@@ -347,7 +347,7 @@ test "kv safety: a pieced open beside a running stream posts its scattered state
     while (id * pb >= 3 * arena.piece_bytes) : (id -= 2) freed[id] = true;
     @memset(freed[0..8], true);
     for (0..count) |i| if (freed[count - 1 - i]) try pool.pool.drop(@intCast(count - 1 - i)); // page 0 on top
-    try std.testing.expect(pool.pool.findRun(2) == null);
+    try std.testing.expect(pool.pool.findRun(l.statePages()) == null); // no run the state could take: pieces only
 
     try std.testing.expect(!pool.waits(512, false)); // alone: nothing posted, the open maps on its own thread
     try std.testing.expect(s.ahead == null and std.mem.indexOfScalar(bool, &mapped, true) == null);
