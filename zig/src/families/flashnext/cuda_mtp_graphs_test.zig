@@ -93,6 +93,8 @@ const Draft = struct {
     out: Buf = .{ .ptr = 0x2000_0000 },
     dlogits: Buf = .{ .ptr = 0x2100_0000 },
     saved: Buf = .{ .ptr = 0x2200_0000 },
+    saved_tail: u64 = 0x2300_0000,
+    saved_nrow: u64 = 0x2400_0000,
     keep: parts.Keep = .{},
 };
 
