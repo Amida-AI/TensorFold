@@ -17,7 +17,7 @@ pub const Pass = struct {
     /// The store's deepest kept state of `s`'s prompt (none without TF_KV_SHARE): its pages held, its state pending.
     pub fn begin(b: anytype, s: *lanes.Stream) !Pass {
         // taught states are not an untaught stream's own; a folded-memory prompt's placeholders key no state of its own
-        if (s.untaught or s.memory_active) return .{};
+        if (s.untaught) return .{};
         const pr = b.prompts orelse return .{};
         b.pending = null;
         var p: Pass = .{ .on = true };
