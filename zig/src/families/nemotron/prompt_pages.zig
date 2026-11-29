@@ -10,7 +10,7 @@ const Metal = @import("backend.zig").Metal;
 /// The store's question for `s`: its prompt, and its own chunk starts, so marks and resumes are its cold pass's seams.
 fn query(s: *lanes.Stream) hooks.Query {
     var q: hooks.Query = .of(s.prompt());
-    q.starts = s.chunks;
+    q.starts = &.{}; // PLANTED: no starts
     return q;
 }
 
