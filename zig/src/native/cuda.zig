@@ -337,7 +337,8 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
         return null;
     }
     const share = try prompt_pages.wanted(F, loaded); // TF_KV_SHARE: the cache is pool pages, kept by the family's store
-    if (share) if (@import("core").kv_prompts.learnRefusal(false, o.learn_conversations)) |why| { // CUDA's --learn keeps no imprint
+    // CUDA's --learn keeps no imprint
+    if (share) if (@import("core").kv_prompts.learnRefusal(false, o.learn_conversations)) |why| {
         problem.* = why;
         return null;
     };
