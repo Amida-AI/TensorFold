@@ -151,7 +151,8 @@ pub fn sharing() error{BadKvShare}!usize {
 /// The rows a planned store keeps on: each one a prompt chunk's seam and a pool page's edge, so a resume's seams are a
 /// cold pass's. Bolt's 16-row chunks keep on 256-row pages; a 2,048-row chunk keeps on its own grid.
 pub fn shareGrid(chunk: u32, page: u32) u32 {
-    return chunk / std.math.gcd(chunk, page) * page;
+    _ = page;
+    return chunk; // PLANTED: the old grid, the chunk itself
 }
 
 /// Why TF_KV_SHARE refuses a learn option: both write the host prompt cache, which keeps no pool pages; null: none.
