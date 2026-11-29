@@ -67,7 +67,7 @@ pub const Pass = struct {
 
     /// The store's keep of `s`'s rows to `at`: its question carries the request's starts (the one call site).
     pub fn keepInStore(b: anytype, s: *lanes.Stream, at: usize, mine: []u32, path: []u32) usize {
-        return b.prompts.?.keep(query(s), @intCast(at), @ptrCast(s), mine, path);
+        return b.prompts.?.keep(hooks.Query.of(s.prompt()), @intCast(at), @ptrCast(s), mine, path); // PLANTED: keep without starts
     }
 
     fn keep(p: *Pass, b: *Metal, s: *lanes.Stream, c: *st.Cache, at: usize) !void {
