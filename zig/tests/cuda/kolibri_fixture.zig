@@ -177,7 +177,7 @@ pub fn stage(gpu: Gpu, src: []const u8, layer_text: []const u8, out_path: []cons
     defer logits.free();
     var routes = try cuda.DeviceBuffer.alloc(gpu.d, c.layers * tokens_n * slots * 4);
     defer routes.free();
-    const blob = kolibri1.forward_probe.rows * (c.qkvDim() + 2 * c.heads * c.head_dim + 2 * c.kv_heads * c.head_dim) * 2;
+    const blob = kolibri1.forward_probe.bytes(c);
     var attn = try cuda.DeviceBuffer.alloc(gpu.d, blob);
     defer attn.free();
     rig.m.probe = .{ .res = res.ptr, .logits = logits.ptr, .attn = attn.ptr };

@@ -73,7 +73,7 @@ pub fn run(init: std.process.Init, dump_path: []const u8, rev: []const u8, model
     const cuda_res = std.mem.bytesAsSlice(f32, try vs.load(a, io, dd, man, "stage-res.f32", n * c.hidden * 4));
     const cuda_lg = std.mem.bytesAsSlice(f32, try vs.load(a, io, dd, man, "stage-logits.f32", n * c.experts * 4));
     const cuda_routes = std.mem.bytesAsSlice(u32, try vs.load(a, io, dd, man, "stage-routes.u32", c.layers * n * slots * 4));
-    const blob = fwd.probe_rows * (c.qkvDim() + 2 * c.heads * c.head_dim + 2 * c.kv_heads * c.head_dim) * 2;
+    const blob = k1.probe.bytes(c);
     const cuda_attn = std.mem.bytesAsSlice(u16, try vs.load(a, io, dd, man, "stage-attn.bf16", blob));
     const attn_buf = try device.buffer(blob, mtl.ResourceOptions.shared);
     defer attn_buf.deinit();
@@ -120,8 +120,8 @@ fn bf(x: u16) f64 {
 /// q, k and v: scores, probabilities and output against that side's attention output.
 fn attnReport(c: k1.config.Config, mine: []const u16, theirs: []const u16) void {
     const dh = c.head_dim;
-    const p = fwd.probe_rows;
-    const widths = [_]usize{ c.qkvDim(), c.heads * dh, c.kv_heads * dh, c.kv_heads * dh, c.heads * dh };
+    const p = k1.probe.rows;
+    const widths = k1.probe.widths(c);
     const names = [_][]const u8{ "qkv (raw projections)", "q after norm and RoPE", "k after norm and RoPE", "v", "attention output" };
     var off: [5]usize = undefined;
     var at: usize = 0;
@@ -145,9 +145,9 @@ fn attnReport(c: k1.config.Config, mine: []const u16, theirs: []const u16) void 
     const scale = 1.0 / @sqrt(@as(f64, @floatFromInt(dh)));
     const group = c.heads / c.kv_heads;
     for ([_][]const u16{ mine, theirs }, [_][]const u8{ "Metal", "CUDA " }) |side, who| {
-        var worst: f64 = 0;
+        var worst: f64 = -1; // the first head always sets the record, so an exact match prints 0 with real scores
         var worst_h: usize = 0;
-        var sc: [2]f64 = undefined;
+        var sc: [2]f64 = .{ 0, 0 };
         for (0..c.heads) |h| {
             const g = h / group;
             const q = side[off[1] + (1 * c.heads + h) * dh ..][0..dh];

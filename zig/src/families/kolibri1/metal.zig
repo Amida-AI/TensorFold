@@ -6,6 +6,7 @@ pub const fixture = @import("fixture.zig");
 pub const ref = @import("ref.zig");
 pub const weights = @import("metal_weights.zig");
 pub const forward = @import("metal_forward.zig");
+pub const probe = @import("forward_probe.zig");
 
 test {
     _ = @import("metal_forward.zig");
