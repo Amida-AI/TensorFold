@@ -17,7 +17,8 @@ const usage =
     \\  DUMP   a CUDA `kolibri-fixture` dump: its checkpoints rewritten under BASE (default kolibri1-against) and
     \\         refused unless its manifest names SHA (the full CUDA head, required); each checkpoint dir must be fresh
     \\         matched by sha256; every token and route must equal CUDA's on the -exact cases (others: info);
-    \\         plant glue/rows/moe as above, or token:1 / route:1 on the copy of CUDA's dump
+    \\         plant glue/rows/moe as above, fp4:1-3 (NVFP4 ties away, reciprocal, none), kv:1 (a 1.1 reader on the
+    \\         layer before its source), or token:1 / route:1 on the copy of CUDA's dump
     \\Exit 0: every gate passed; 1: a gate failed; 2: usage or setup.
     \\
 ;
@@ -136,6 +137,8 @@ fn plant(text: []const u8) !Plant {
     if (std.mem.eql(u8, block, "glue")) return .{ .ctl = .{ .glue = n } };
     if (std.mem.eql(u8, block, "rows")) return .{ .ctl = .{ .rows = n } };
     if (std.mem.eql(u8, block, "moe")) return .{ .ctl = .{ .moe = n } };
+    if (std.mem.eql(u8, block, "fp4")) return .{ .ctl = .{ .fp4 = n } };
+    if (std.mem.eql(u8, block, "kv") and n == 1) return .{ .ctl = .{ .kv = n } };
     if (std.mem.eql(u8, block, "swap") and n == 1) return .{ .host = .swap };
     if (std.mem.eql(u8, block, "route") and n == 1) return .{ .host = .route };
     return error.Usage;
@@ -164,7 +167,7 @@ fn against(init: std.process.Init, args: []const [:0]const u8) !u8 {
     var arena: std.heap.ArenaAllocator = .init(init.gpa);
     defer arena.deinit();
     const ok = try vs.run(arena.allocator(), init.gpa, init.io, args[0], expect.?, base, ctl, host);
-    const planted = ctl.glue + ctl.rows + ctl.moe != 0 or host != .none;
+    const planted = ctl.glue + ctl.rows + ctl.moe + ctl.fp4 + ctl.kv != 0 or host != .none;
     std.debug.print("{s} kolibri1 metal against cuda{s}\n", .{ if (ok) "PASS" else "FAIL", if (planted) " (planted)" else "" });
     return if (ok) 0 else 1;
 }
