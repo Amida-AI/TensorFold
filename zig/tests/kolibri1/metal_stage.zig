@@ -10,22 +10,15 @@ const fwd = k1.forward;
 const fixture = k1.fixture;
 const n = fixture.dump.tokens_n;
 
-/// The dump's own stage files (CUDA `kolibri-stage`), checked against its stage-manifest: rev, model, layer, sha256.
-fn stageFile(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, man: []const u8, name: []const u8) ![]align(4) u8 {
-    const want = vs.field(man, "file", name) orelse return error.NotInManifest;
-    const data = try dir.readFileAllocOptions(io, name, a, .limited(1 << 30), .@"4", null);
-    var h: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(data, &h, .{});
-    const line = try std.fmt.allocPrint(a, "{d} {s}", .{ data.len, &std.fmt.bytesToHex(h, .lower) });
-    if (!std.mem.eql(u8, line, want)) return error.StageMismatch;
-    return data;
-}
-
 /// Top-`k` experts of one row by logit + bias (lower id on ties), printed with their scores and the k-th to k+1-th gap.
 fn printTop(label: []const u8, logits: []const f32, bias: []const f32, k: usize) void {
     var sc: [384]f32 = undefined;
     var idx: [384]u32 = undefined;
     const e = logits.len;
+    if (e > sc.len or e < k + 1) {
+        std.debug.print("  {s}: {d} experts, no top-{d} with a runner-up\n", .{ label, e, k });
+        return;
+    }
     for (0..e) |i| {
         sc[i] = logits[i] + bias[i];
         idx[i] = @intCast(i);
@@ -35,9 +28,11 @@ fn printTop(label: []const u8, logits: []const f32, bias: []const f32, k: usize)
             return s[x] > s[y] or (s[x] == s[y] and x < y);
         }
     }.f);
-    std.debug.print("  {s} top {d}:", .{ label, k + 2 });
-    for (idx[0 .. k + 2]) |i| std.debug.print(" {d}:{d:.7}", .{ i, sc[i] });
-    std.debug.print("\n  {s} gap {d}th to {d}th {d:.9}\n", .{ label, k, k + 1, sc[idx[k - 1]] - sc[idx[k]] });
+    const shown = @min(e, k + 2);
+    std.debug.print("  {s} top {d}:", .{ label, shown });
+    for (idx[0..shown]) |i| std.debug.print(" {d}:{d:.7}", .{ i, sc[i] });
+    std.debug.print("\n", .{});
+    std.debug.print("  {s} gap {d}th to {d}th {d:.9}\n", .{ label, k, k + 1, sc[idx[k - 1]] - sc[idx[k]] });
 }
 
 pub fn run(init: std.process.Init, dump_path: []const u8, rev: []const u8, model: []const u8, layer: usize) !u8 {
@@ -56,15 +51,28 @@ pub fn run(init: std.process.Init, dump_path: []const u8, rev: []const u8, model
         std.debug.print("FAIL stage-manifest is not rev {s}, model {s}, layer {d}\n", .{ rev, model, layer });
         return 1;
     }
-    const cuda_res = std.mem.bytesAsSlice(f32, try stageFile(a, io, dd, man, "stage-res.f32"));
-    const cuda_lg = std.mem.bytesAsSlice(f32, try stageFile(a, io, dd, man, "stage-logits.f32"));
-    const cuda_routes = std.mem.bytesAsSlice(u32, try dd.readFileAllocOptions(io, "real-A.routes", a, .limited(1 << 30), .@"4", null));
+    const real_path = try std.fmt.allocPrint(a, "{s}/real", .{dump_path});
+    var real_dir = try std.Io.Dir.cwd().openDir(io, real_path, .{});
+    defer real_dir.close(io);
+    const ids = try a.alloc(u32, n);
+    var prng = std.Random.DefaultPrng.init(fixture.prompt_seed);
+    fixture.prompt(prng.random(), ids, 1024);
+    const ids_line = try std.fmt.allocPrint(a, "{d} {x:0>16}", .{ n, std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(ids)) });
+    const digest = try fixture.digest(gpa, io, real_path, real_dir);
+    const digest_hex = &std.fmt.bytesToHex(digest, .lower);
+    if (!std.mem.eql(u8, vs.manLine(man, "ids") orelse "", ids_line) or !std.mem.eql(u8, vs.manLine(man, "case") orelse "", try std.fmt.allocPrint(a, "real {s}", .{digest_hex}))) {
+        std.debug.print("FAIL stage-manifest is not this prompt or this checkpoint (ids {s}, checkpoint sha256 {s})\n", .{ ids_line, digest_hex });
+        return 1;
+    }
     const device = try mtl.Device.init();
     defer device.deinit();
-    var w = try k1.weights.load(gpa, io, device, try std.fmt.allocPrint(a, "{s}/real", .{dump_path}));
+    var w = try k1.weights.load(gpa, io, device, real_path);
     defer w.deinit();
     const c = w.config;
     const slots = c.top_k + 1;
+    const cuda_res = std.mem.bytesAsSlice(f32, try vs.load(a, io, dd, man, "stage-res.f32", n * c.hidden * 4));
+    const cuda_lg = std.mem.bytesAsSlice(f32, try vs.load(a, io, dd, man, "stage-logits.f32", n * c.experts * 4));
+    const cuda_routes = std.mem.bytesAsSlice(u32, try vs.load(a, io, dd, man, "stage-routes.u32", c.layers * n * slots * 4));
     const res_buf = try device.buffer(c.layers * 2 * n * c.hidden * 4, mtl.ResourceOptions.shared);
     defer res_buf.deinit();
     const lg_buf = try device.buffer(n * c.experts * 4, mtl.ResourceOptions.shared);
@@ -74,13 +82,10 @@ pub fn run(init: std.process.Init, dump_path: []const u8, rev: []const u8, model
     @memset(picks_buf.slice(u32, c.layers * n * slots), fixture.poison);
     var model_m = try fwd.Model.init(gpa, device, &w, n, n, .{});
     defer model_m.deinit();
-    const ids = try a.alloc(u32, n);
-    var prng = std.Random.DefaultPrng.init(fixture.prompt_seed);
-    fixture.prompt(prng.random(), ids, 1024);
     _ = try model_m.forward(ids, true, .{ .buf = res_buf, .picks = .{ .buf = picks_buf, .rows = n, .at = 0 }, .logits = lg_buf });
     const mres = res_buf.slice(f32, n * c.hidden)[0 .. n * c.hidden];
     const mlg = lg_buf.slice(f32, n * c.experts);
-    const mpk = picks_buf.slice(u32, c.layers * n * slots)[0 .. n * slots];
+    const mpk = picks_buf.slice(u32, c.layers * n * slots)[0 .. c.layers * n * slots];
     const bias = w.layers[0].bias.buf.slice(f32, c.experts);
     const cpk = cuda_routes[0 .. n * slots];
     var first_pick: ?usize = null;

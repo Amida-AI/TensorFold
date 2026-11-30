@@ -143,7 +143,7 @@ const Dump = struct {
 };
 
 /// `kolibri-stage SRC LAYER OUT REV`: the real layer repacked to OUT/real, then one 640-row call: layer 0's residual
-/// after attention and its router logits, fp32, to OUT/stage-res.f32 and OUT/stage-logits.f32, with OUT/stage-manifest.
+/// after attention, its router logits and every layer's routes, to OUT/stage-*; OUT/stage-manifest binds them.
 pub fn stage(gpu: Gpu, src: []const u8, layer_text: []const u8, out_path: []const u8, rev: []const u8) !void {
     var arena: std.heap.ArenaAllocator = .init(gpu.gpa);
     defer arena.deinit();
@@ -162,35 +162,43 @@ pub fn stage(gpu: Gpu, src: []const u8, layer_text: []const u8, out_path: []cons
     defer dir.close(gpu.io);
     _ = try fixture.repack(a, gpu.io, src, label, at, 1024, dir);
     const path = try std.fmt.allocPrint(a, "{s}/real", .{out_path});
+    const digest = try fixture.digest(gpu.gpa, gpu.io, path, dir);
     var rig: Rig = undefined;
     try rig.init(gpu, path, null, 1024, 2, tokens_n);
     defer rig.deinit();
     const c = rig.m.c;
+    const slots = c.top_k + 1;
     var prng = std.Random.DefaultPrng.init(fixture.prompt_seed);
     const ids = try a.alloc(u32, tokens_n);
     fixture.prompt(prng.random(), ids, 1024);
-    const res = try cuda.DeviceBuffer.alloc(gpu.d, tokens_n * c.hidden * 4);
+    var res = try cuda.DeviceBuffer.alloc(gpu.d, tokens_n * c.hidden * 4);
     defer res.free();
-    const logits = try cuda.DeviceBuffer.alloc(gpu.d, tokens_n * c.experts * 4);
+    var logits = try cuda.DeviceBuffer.alloc(gpu.d, tokens_n * c.experts * 4);
     defer logits.free();
-    rig.m.stage = .{ .res = res.ptr, .logits = logits.ptr };
+    var routes = try cuda.DeviceBuffer.alloc(gpu.d, c.layers * tokens_n * slots * 4);
+    defer routes.free();
+    rig.m.probe = .{ .res = res.ptr, .logits = logits.ptr };
+    rig.m.routes = .{ .buf = routes.ptr, .rows = tokens_n, .at = 0 };
     const rows = try a.alloc(usize, tokens_n);
     for (rows, 0..) |*x, i| x.* = i;
     try rig.m.forward(rig.ops(), &.{.{ .slot = 0, .p0 = 0, .tokens = ids }}, true, rows, rig.logits.ptr);
-    rig.m.stage = null;
+    rig.m.probe = null;
+    rig.m.routes = null;
     try rig.s.synchronize();
     const res_host = try a.alloc(f32, tokens_n * c.hidden);
     try res.download(0, std.mem.sliceAsBytes(res_host));
     const lg_host = try a.alloc(f32, tokens_n * c.experts);
     try logits.download(0, std.mem.sliceAsBytes(lg_host));
+    const rt_host = try a.alloc(u32, c.layers * tokens_n * slots);
+    try routes.download(0, std.mem.sliceAsBytes(rt_host));
     var man: std.Io.Writer.Allocating = .init(a);
-    try man.writer.print("kolibri1-stage 1\nrev {s}\nmodel {s}\nlayer {d}\n", .{ rev, source.revision, at });
-    for ([_][]const u8{ "stage-res.f32", "stage-logits.f32" }, [_][]const u8{ std.mem.sliceAsBytes(res_host), std.mem.sliceAsBytes(lg_host) }) |name, bytes| {
+    try man.writer.print("kolibri1-stage 1\nrev {s}\nmodel {s}\nlayer {d}\nids {d} {x:0>16}\ncase real {s}\n", .{ rev, source.revision, at, tokens_n, std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(ids)), &std.fmt.bytesToHex(digest, .lower) });
+    for ([_][]const u8{ "stage-res.f32", "stage-logits.f32", "stage-routes.u32" }, [_][]const u8{ std.mem.sliceAsBytes(res_host), std.mem.sliceAsBytes(lg_host), std.mem.sliceAsBytes(rt_host) }) |name, bytes| {
         try out.writeFile(gpu.io, .{ .sub_path = name, .data = bytes });
         var h: [32]u8 = undefined;
         Sha256.hash(bytes, &h, .{});
         try man.writer.print("file {s} {d} {s}\n", .{ name, bytes.len, &std.fmt.bytesToHex(h, .lower) });
     }
     try out.writeFile(gpu.io, .{ .sub_path = "stage-manifest", .data = man.written() });
-    check.pass("kolibri1 stage: layer {d} residual and router logits, one {d}-row call, in {s}", .{ at, tokens_n, out_path });
+    check.pass("kolibri1 stage: layer {d} residual, router logits and routes, one {d}-row call, in {s}", .{ at, tokens_n, out_path });
 }

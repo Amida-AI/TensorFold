@@ -61,12 +61,12 @@ pub const Model = struct {
     buffers: std.ArrayList(DeviceBuffer) = .empty,
     planned: ?usize = null, // a plan: the bytes counted, nothing allocated
     routes: ?Routes = null, // checks only: each layer's picks copied out after its route
-    stage: ?Stage = null, // checks only: layer 0's residual after attention and its router logits, from row 0
+    probe: ?Probe = null, // checks only: layer 0's residual after attention and its router logits, from row 0
 
     /// Where `launch` copies the picks: int32 [layer][rows][top_k + 1], this call's rows from row `at`.
     pub const Routes = struct { buf: u64, rows: usize, at: usize };
     /// Layer 0 of a one-call forward: fp32 [row][hidden] residual and fp32 [row][experts] router logits.
-    pub const Stage = struct { res: u64, logits: u64 };
+    pub const Probe = struct { res: u64, logits: u64 };
 
     const Scratch = struct { ids: u64, pos: u64, slot: u64, res: u64, x: u64, qkv: u64, q: u64, kn: u64, vn: u64, att: u64, o: u64, part: u64, logits_e: u64, pick: u64, wts: u64, plan: grouped.Plan, act: u64, y: u64, mo: u64, flat: u64, paths: u64, depths: u64, offs: u64, sel: u64, win: u64, tree: u64, ctab: u64 };
 
@@ -517,7 +517,7 @@ pub const Model = struct {
             }
             try (if (prompt) lin.prompt(s, L.o, .{ .x = m.s.att, .part = m.s.part }, m.s.o, n) else lin.decode(s, L.o, .{ .x = m.s.att, .part = m.s.part }, m.s.o, n));
             try o.addRms(m.s.o, m.s.res, L.post_attn_norm, L.pre_moe_norm, m.s.x, n, c.hidden, c.eps);
-            if (i == 0) if (m.stage) |st| try m.d.check(m.d.api.cuMemcpyDtoDAsync_v2(st.res, m.s.res, n * c.hidden * 4, s.handle), "cuMemcpyDtoDAsync");
+            if (i == 0) if (m.probe) |st| try m.d.check(m.d.api.cuMemcpyDtoDAsync_v2(st.res, m.s.res, n * c.hidden * 4, s.handle), "cuMemcpyDtoDAsync");
             // routed experts by sigmoid + bias, the shared one at weight 1; a dense layer: its MLP alone at weight 1
             const dense = c.dense[i];
             const sl = if (dense) 1 else slots_e;
@@ -527,7 +527,7 @@ pub const Model = struct {
             const its = if (dense) grouped.maxItems(np, 1, tile) else items;
             if (!dense) {
                 try o.dense(m.s.x, c.hidden, L.router, m.s.logits_e, n, c.hidden, c.experts);
-                if (i == 0) if (m.stage) |st| try m.d.check(m.d.api.cuMemcpyDtoDAsync_v2(st.logits, m.s.logits_e, n * c.experts * 4, s.handle), "cuMemcpyDtoDAsync");
+                if (i == 0) if (m.probe) |st| try m.d.check(m.d.api.cuMemcpyDtoDAsync_v2(st.logits, m.s.logits_e, n * c.experts * 4, s.handle), "cuMemcpyDtoDAsync");
                 try o.topk(m.s.logits_e, L.bias, m.s.pick, m.s.wts, n, c.experts, c.top_k);
                 if (m.routes) |r| try m.d.check(m.d.api.cuMemcpyDtoDAsync_v2(r.buf + (i * r.rows + r.at) * slots_e * 4, m.s.pick, n * slots_e * 4, s.handle), "cuMemcpyDtoDAsync");
             }

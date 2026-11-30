@@ -25,7 +25,7 @@ pub fn field(text: []const u8, key: []const u8, name: []const u8) ?[]const u8 {
 }
 
 /// A dump file, refused unless its length and sha256 are the manifest's.
-fn load(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, man: []const u8, name: []const u8, bytes: usize) ![]align(4) u8 {
+pub fn load(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, man: []const u8, name: []const u8, bytes: usize) ![]align(4) u8 {
     const want = field(man, "file", name) orelse return error.NotInManifest;
     const data = try dir.readFileAllocOptions(io, name, a, .limited(bytes + 1), .@"4", null);
     var h: [32]u8 = undefined;
