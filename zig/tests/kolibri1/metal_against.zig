@@ -88,9 +88,21 @@ fn compare(a: std.mem.Allocator, name: []const u8, c: k1.config.Config, gate: bo
     return ok or !gate;
 }
 
+/// The manifest's value of the line `key VALUE` (the first such line), or null.
+fn manLine(text: []const u8, key: []const u8) ?[]const u8 {
+    var lines = std.mem.tokenizeScalar(u8, text, '\n');
+    while (lines.next()) |l| {
+        if (l.len > key.len and std.mem.eql(u8, l[0..key.len], key) and l[key.len] == ' ') return l[key.len + 1 ..];
+    }
+    return null;
+}
+
 /// Each case: the seeded checkpoint rewritten (a layer dump: its repacked `real`), matched to CUDA's, A and B compared;
 /// the dump must be at `expect_rev`.
-pub fn run(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dump_path: []const u8, expect_rev: []const u8, base: []const u8, ctl: fwd.Ctl, plant: Plant) !bool {
+/// `want`: a real-layer dump is gated only when its layer and model revision are the ones the caller names (from outside it).
+pub const Want = struct { layer: ?usize, model: ?[]const u8 };
+
+pub fn run(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dump_path: []const u8, expect_rev: []const u8, want: Want, base: []const u8, ctl: fwd.Ctl, plant: Plant) !bool {
     var dd = try std.Io.Dir.cwd().openDir(io, dump_path, .{});
     defer dd.close(io);
     const man = try dd.readFileAlloc(io, "manifest", a, .limited(1 << 20));
@@ -103,6 +115,15 @@ pub fn run(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dump_path: 
         return false;
     }
     std.debug.print("info CUDA dump at rev {s} (expected)\n", .{rev});
+    if (real) {
+        const layer_text = try std.fmt.allocPrint(a, "{d}", .{want.layer orelse 0});
+        const got_layer = manLine(man, "layer") orelse "";
+        const got_model = manLine(man, "model") orelse "";
+        if (want.layer == null or want.model == null or !std.mem.eql(u8, got_layer, layer_text) or !std.mem.eql(u8, got_model, want.model.?)) {
+            std.debug.print("FAIL the dump is layer {s} of model {s}; the gate needs --layer {?d} --model-rev {?s}\n", .{ got_layer, got_model, want.layer, want.model });
+            return false;
+        }
+    }
     const ids = try a.alloc(u32, n);
     var prng = std.Random.DefaultPrng.init(fixture.prompt_seed);
     fixture.prompt(prng.random(), ids, 1024);

@@ -42,25 +42,18 @@ pub fn layer(gpu: Gpu, src: []const u8, layer_text: []const u8, out_path: []cons
     const at = try std.fmt.parseInt(usize, layer_text, 10);
     var d = try Dump.open(gpu, a, out_path, rev, "kolibri1-layer 1");
     defer d.out.close(gpu.io);
-    const Source = struct { repository: []const u8 = "unrecorded", revision: []const u8 = "unrecorded" };
-    var source: Source = .{};
-    const sp = try std.fmt.allocPrint(a, "{s}/SOURCE.json", .{src}); // the download's provenance, when recorded
-    if (std.Io.Dir.cwd().readFileAlloc(gpu.io, sp, a, .limited(1 << 20))) |text| {
-        source = try std.json.parseFromSliceLeaky(Source, a, text, .{ .ignore_unknown_fields = true });
-    } else |e| if (e != error.FileNotFound) return e;
+    // the release's provenance is required: the manifest names the model revision the layer came from
+    const Source = struct { repository: []const u8, revision: []const u8 };
+    const text = try std.Io.Dir.cwd().readFileAlloc(gpu.io, try std.fmt.allocPrint(a, "{s}/SOURCE.json", .{src}), a, .limited(1 << 20));
+    const source = try std.json.parseFromSliceLeaky(Source, a, text, .{ .ignore_unknown_fields = true });
     const label = try std.fmt.allocPrint(a, "{s}@{s} layer {d}, embedding and head rows 0-1023", .{ source.repository, source.revision, at });
+    try d.man.writer.print("model {s}\nlayer {d}\n", .{ source.revision, at });
     try d.out.createDirPath(gpu.io, "real");
     var dir = try d.out.openDir(gpu.io, "real", .{});
     defer dir.close(gpu.io);
     const copied = try fixture.repack(a, gpu.io, src, label, at, 1024, dir);
     try d.man.writer.print("repacked {s}\n", .{label});
     for (copied) |c| try d.man.writer.print("tensor {s} {s} {d} {s}\n", .{ c.from, c.to, c.len, &std.fmt.bytesToHex(c.sha, .lower) });
-    for ([_][]const u8{ "config.json", "model.safetensors" }) |name| {
-        const bytes = try dir.readFileAlloc(gpu.io, name, a, .limited(1 << 32));
-        var h: [32]u8 = undefined;
-        Sha256.hash(bytes, &h, .{});
-        try d.man.writer.print("file real/{s} {d} {s}\n", .{ name, bytes.len, &std.fmt.bytesToHex(h, .lower) });
-    }
     try d.case("real", dir, skip);
     try d.finish();
     check.pass("kolibri1 layer: {s} repacked ({d} tensors), A and B, every row's logits finite and every route written and valid, in {s}", .{ label, copied.len, out_path });
@@ -77,11 +70,13 @@ const Dump = struct {
 
     fn open(gpu: Gpu, a: std.mem.Allocator, path: []const u8, rev: []const u8, kind: []const u8) !Dump {
         if (rev.len != 40 or std.mem.indexOfNone(u8, rev, "0123456789abcdef") != null) return error.BadRev; // the full head SHA
-        try std.Io.Dir.cwd().createDirPath(gpu.io, path);
-        var d: Dump = .{ .gpu = gpu, .a = a, .path = path, .out = try std.Io.Dir.cwd().openDir(gpu.io, path, .{}), .man = .init(a), .ids = try a.alloc(u32, tokens_n) };
+        // every fallible allocation first: the directory handle is taken last, so no failure leaks it
+        var d: Dump = .{ .gpu = gpu, .a = a, .path = path, .out = undefined, .man = .init(a), .ids = try a.alloc(u32, tokens_n) };
         var prng = std.Random.DefaultPrng.init(fixture.prompt_seed);
         fixture.prompt(prng.random(), d.ids, 1024); // every case's vocab
         try d.man.writer.print("{s}\nrev {s}\nids {d} {x:0>16}\n", .{ kind, rev, tokens_n, std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(d.ids)) });
+        try std.Io.Dir.cwd().createDirPath(gpu.io, path);
+        d.out = try std.Io.Dir.cwd().openDir(gpu.io, path, .{});
         return d;
     }
 
