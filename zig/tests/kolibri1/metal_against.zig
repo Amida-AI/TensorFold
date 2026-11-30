@@ -10,8 +10,8 @@ const fixture = k1.fixture;
 const dump = fixture.dump;
 const n = dump.tokens_n;
 
-/// Host plants on Metal's copy of CUDA's dump: row 0's token moved, or layer 0 row 0's picks 2 and 3 swapped.
-pub const Plant = enum { none, token, route };
+/// Host plants: CUDA's row 0 token moved, its layer 0 row 0 picks 2 and 3 swapped, or a K bit only B's calls flip.
+pub const Plant = enum { none, token, route, cache };
 
 /// The manifest's line for `key` `name` (`case NAME SHA`, `file NAME BYTES SHA`): the fields after the name.
 fn field(text: []const u8, key: []const u8, name: []const u8) ?[]const u8 {
@@ -84,6 +84,36 @@ fn compare(a: std.mem.Allocator, name: []const u8, c: k1.config.Config, gate: bo
     return ok or !gate;
 }
 
+/// Metal's B against its A on every case: bits and routes equal before B's ring wraps (same keys, same order).
+fn selfSame(name: []const u8, c: k1.config.Config, ring: usize, a_lg: []const f32, b_lg: []const f32, a_rt: []const u32, b_rt: []const u32) bool {
+    const v = c.vocab;
+    const slots = c.top_k + 1;
+    const same = if (std.mem.indexOfScalar(bool, c.full[0..c.layers], false) == null) n else @min(n, ring);
+    var bits = [2]usize{ 0, 0 }; // rows whose logits differ in any bit: before the wrap, past it
+    var routes = [2]usize{ 0, 0 };
+    var tokens: usize = 0;
+    for (0..n) |r| {
+        const past = @intFromBool(r >= same);
+        const x = std.mem.sliceAsBytes(a_lg[r * v ..][0..v]);
+        const y = std.mem.sliceAsBytes(b_lg[r * v ..][0..v]);
+        if (!std.mem.eql(u8, x, y)) {
+            if (bits[0] + bits[1] == 0) std.debug.print("  row {d}: first value off at byte {d}\n", .{ r, std.mem.indexOfDiff(u8, x, y).? });
+            bits[past] += 1;
+        }
+        if (past == 1 and std.mem.indexOfMax(f32, a_lg[r * v ..][0..v]) != std.mem.indexOfMax(f32, b_lg[r * v ..][0..v])) tokens += 1;
+        for (0..c.layers) |l| {
+            const i = (l * n + r) * slots;
+            if (std.mem.eql(u32, a_rt[i..][0..slots], b_rt[i..][0..slots])) continue;
+            if (routes[0] + routes[1] == 0) std.debug.print("  layer {d} row {d}: A's route {any}, B's {any}\n", .{ l, r, a_rt[i..][0..slots], b_rt[i..][0..slots] });
+            routes[past] += 1;
+        }
+    }
+    const ok = bits[0] == 0 and routes[0] == 0;
+    std.debug.print("{s} {s} Metal A == B: rows 0..{d} logits differ in bits on {d}, routes on {d} of {d} rows x layers\n", .{ if (ok) "PASS" else "FAIL", name, same - 1, bits[0], routes[0], same * c.layers });
+    if (same < n) std.debug.print("info {s} Metal A vs B past B's ring ({d} keys), rows {d}..{d}: bits differ on {d}, tokens on {d}, routes on {d}\n", .{ name, ring, same, n - 1, bits[1], tokens, routes[1] });
+    return ok;
+}
+
 /// Each manifest case: checkpoint rewritten, matched to CUDA's, A and B compared; the dump must be at `expect_rev`.
 pub fn run(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dump_path: []const u8, expect_rev: []const u8, base: []const u8, ctl: fwd.Ctl, plant: Plant) !bool {
     var dd = try std.Io.Dir.cwd().openDir(io, dump_path, .{});
@@ -108,6 +138,7 @@ pub fn run(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dump_path: 
     const device = try mtl.Device.init();
     defer device.deinit();
     var ok = try fp4Rows(a, gpa, io, dd, man, device, ctl.fp4);
+    exact.plant_cache = plant == .cache;
     for (dump.cases) |cs| {
         const path = try std.fmt.allocPrint(a, "{s}/{s}", .{ base, cs.name });
         try std.Io.Dir.cwd().createDirPath(io, path);
@@ -135,6 +166,7 @@ pub fn run(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dump_path: 
         }
         const picks_buf = try device.buffer(len * 4, mtl.ResourceOptions.shared);
         defer picks_buf.deinit();
+        var arm_a: struct { lg: []const f32 = &.{}, rt: []const u32 = &.{} } = .{};
         for ([_][]const u8{ "A", "B" }, [_]usize{ n, dump.chunk }, [_]usize{ n, dump.singles }) |arm, chunk, singles| {
             @memset(picks_buf.slice(u32, len), fixture.poison); // fresh per arm: a missed copy shows as poison
             var model = try fwd.Model.init(gpa, device, &w, n, chunk, ctl);
@@ -145,6 +177,7 @@ pub fn run(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dump_path: 
             }
             const mine = try exact.run(a, &model, ids, chunk, singles, null, picks_buf);
             const my_routes = try a.dupe(u32, picks_buf.slice(u32, len));
+            if (chunk == n) arm_a = .{ .lg = mine, .rt = my_routes } else ok = selfSame(cs.name, c, model.ring, arm_a.lg, mine, arm_a.rt, my_routes) and ok;
             const lg = try load(a, io, dd, man, try std.fmt.allocPrint(a, "{s}-{s}.logits", .{ cs.name, arm }), n * c.vocab * 4);
             const rt = try load(a, io, dd, man, try std.fmt.allocPrint(a, "{s}-{s}.routes", .{ cs.name, arm }), len * 4);
             const theirs = std.mem.bytesAsSlice(f32, lg);
