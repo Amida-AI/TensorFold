@@ -115,12 +115,20 @@ pub fn run(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dump_path: 
         return false;
     }
     std.debug.print("info CUDA dump at rev {s} (expected)\n", .{rev});
+    // the layer and model flags only mean something on a real-layer dump: a seeded dump refuses them
+    if (!real and (want.layer != null or want.model != null)) {
+        std.debug.print("FAIL the dump is a seeded fixture; --layer and --model-rev name a real-layer dump\n", .{});
+        return false;
+    }
     if (real) {
+        // both must be present and nonempty on both sides: a missing line never matches an empty flag
+        const got_layer = manLine(man, "layer");
+        const got_model = manLine(man, "model");
         const layer_text = try std.fmt.allocPrint(a, "{d}", .{want.layer orelse 0});
-        const got_layer = manLine(man, "layer") orelse "";
-        const got_model = manLine(man, "model") orelse "";
-        if (want.layer == null or want.model == null or !std.mem.eql(u8, got_layer, layer_text) or !std.mem.eql(u8, got_model, want.model.?)) {
-            std.debug.print("FAIL the dump is layer {s} of model {s}; the gate needs --layer {?d} --model-rev {?s}\n", .{ got_layer, got_model, want.layer, want.model });
+        const ok = want.layer != null and want.model != null and want.model.?.len > 0 and got_layer != null and got_model != null and got_model.?.len > 0 and
+            std.mem.eql(u8, got_layer.?, layer_text) and std.mem.eql(u8, got_model.?, want.model.?);
+        if (!ok) {
+            std.debug.print("FAIL the dump is layer {s} of model {s}; the gate needs --layer {?d} --model-rev {?s}\n", .{ got_layer orelse "missing", got_model orelse "missing", want.layer, want.model });
             return false;
         }
     }
