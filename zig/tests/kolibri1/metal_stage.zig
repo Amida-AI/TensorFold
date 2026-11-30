@@ -2,6 +2,7 @@
 //! Compares the residual after attention, the router logits and the picks on the same bytes; prints the first
 //! differing row with its top-8 by logit + bias and the 6th-to-7th gap. Information only: exit 0 unless setup fails.
 const std = @import("std");
+const core = @import("core");
 const mtl = @import("metal");
 const k1 = @import("kolibri1_metal");
 const vs = @import("metal_against.zig");
@@ -35,7 +36,7 @@ fn printTop(label: []const u8, logits: []const f32, bias: []const f32, k: usize)
     std.debug.print("  {s} gap {d}th to {d}th {d:.9}\n", .{ label, k, k + 1, sc[idx[k - 1]] - sc[idx[k]] });
 }
 
-pub fn run(init: std.process.Init, dump_path: []const u8, rev: []const u8, model: []const u8, layer: usize) !u8 {
+pub fn run(init: std.process.Init, dump_path: []const u8, rev: []const u8, model: []const u8, layer: usize, with_f64: bool) !u8 {
     const gpa = init.gpa;
     const io = init.io;
     var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -109,7 +110,71 @@ pub fn run(init: std.process.Init, dump_path: []const u8, rev: []const u8, model
     std.debug.print("info row {d} residual hash: Metal {x:0>16}, CUDA {x:0>16}\n", .{ r, std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(mres[r * c.hidden ..][0..c.hidden])), std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(cuda_res[r * c.hidden ..][0..c.hidden])) });
     printTop("Metal", mlg[r * c.experts ..][0..c.experts], bias, c.top_k);
     printTop("CUDA ", cuda_lg[r * c.experts ..][0..c.experts], bias, c.top_k);
+    if (with_f64) try f64Report(a, gpa, io, real_path, c, ids, .{ mres, cuda_res }, .{ mlg, cuda_lg }, bias, .{ mpk, cpk });
     return 0;
+}
+
+/// The f64 reference (ref.zig: float64, rounded where the engine stores) over the same bytes and prompt: each backend's
+/// error at layer 0's residual after attention and its routing keys (logit + bias), and every Metal-vs-CUDA route flip
+/// set against the reference's own 6th-to-7th gap and the backends' key error on that row.
+fn f64Report(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, path: []const u8, c: k1.config.Config, ids: []const u32, res: [2][]const f32, lg: [2][]const f32, bias: []const f32, pk: [2][]const u32) !void {
+    var ck = try core.checkpoint.Checkpoint.openModel(gpa, io, path);
+    defer ck.close();
+    var map = try k1.names.map(gpa, &ck, c);
+    defer map.deinit();
+    const slots = c.top_k + 1;
+    const own = try a.alloc([]u32, c.layers);
+    const keys = try a.alloc([]f64, c.layers);
+    for (own, keys) |*o, *k| {
+        o.* = try a.alloc(u32, n * slots);
+        k.* = try a.alloc(f64, n * c.experts);
+    }
+    const want = try k1.ref.runWith(a, &map, c, ids, .{ .picks = own, .keys = keys });
+    const who = [_][]const u8{ "Metal", "CUDA " };
+    const key = [2][]f64{ try a.alloc(f64, n * c.experts), try a.alloc(f64, n * c.experts) };
+    for (0..2) |s| {
+        for (key[s], 0..) |*k, i| k.* = @as(f32, lg[s][i] + bias[i % c.experts]); // the kernels' fp32 key
+        errors(who[s], "residual after attention", res[s], want.attn[0], c.hidden);
+        errors(who[s], "routing keys (logit + bias)", key[s], keys[0], c.experts);
+        var off: usize = 0;
+        for (0..n) |r| off += @intFromBool(!std.mem.eql(u32, pk[s][r * slots ..][0..slots], own[0][r * slots ..][0..slots]));
+        std.debug.print("info f64 {s} picks differ from the reference's on {d} of {d} rows\n", .{ who[s], off, n });
+    }
+    var flips: usize = 0;
+    var inside: usize = 0;
+    const sorted = try a.alloc(f64, c.experts);
+    for (0..n) |r| {
+        if (std.mem.eql(u32, pk[0][r * slots ..][0..slots], pk[1][r * slots ..][0..slots])) continue;
+        flips += 1;
+        const want_k = keys[0][r * c.experts ..][0..c.experts];
+        @memcpy(sorted, want_k);
+        std.mem.sort(f64, sorted, {}, std.sort.desc(f64));
+        const gap = sorted[c.top_k - 1] - sorted[c.top_k];
+        var noise: f64 = 0;
+        for (0..2) |s| for (key[s][r * c.experts ..][0..c.experts], want_k) |x, y| {
+            noise = @max(noise, @abs(x - y));
+        };
+        inside += @intFromBool(gap < noise);
+        std.debug.print("info f64 flip row {d}: reference gap 6th to 7th {e:.3}, largest backend key error on the row {e:.3}{s}\n", .{ r, gap, noise, if (gap < noise) " (inside the error)" else "" });
+    }
+    std.debug.print("info f64 route flips Metal vs CUDA: {d}, of them with the reference's gap under the backends' key error: {d}\n", .{ flips, inside });
+}
+
+/// Max absolute error against the reference, and the largest per-row error relative to that row's largest |reference|.
+fn errors(who: []const u8, what: []const u8, got: anytype, want: []const f64, width: usize) void {
+    var worst: f64 = 0;
+    var rel: f64 = 0;
+    for (0..want.len / width) |r| {
+        var row_err: f64 = 0;
+        var row_max: f64 = 0;
+        for (got[r * width ..][0..width], want[r * width ..][0..width]) |x, y| {
+            row_err = @max(row_err, @abs(@as(f64, x) - y));
+            row_max = @max(row_max, @abs(y));
+        }
+        worst = @max(worst, row_err);
+        if (row_max > 0) rel = @max(rel, row_err / row_max);
+    }
+    std.debug.print("info f64 {s} {s}: max abs error {e:.3}, max row-relative error {e:.3}\n", .{ who, what, worst, rel });
 }
 
 fn bf(x: u16) f64 {
