@@ -66,7 +66,6 @@ pub const Model = struct {
 
     /// Where `launch` copies the picks: int32 [layer][rows][top_k + 1], this call's rows from row `at`.
     pub const Routes = struct { buf: u64, rows: usize, at: usize };
-    /// Layer 0 of a one-call forward: fp32 [row][hidden] residual and fp32 [row][experts] router logits.
     const Scratch = struct { ids: u64, pos: u64, slot: u64, res: u64, x: u64, qkv: u64, q: u64, kn: u64, vn: u64, att: u64, o: u64, part: u64, logits_e: u64, pick: u64, wts: u64, plan: grouped.Plan, act: u64, y: u64, mo: u64, flat: u64, paths: u64, depths: u64, offs: u64, sel: u64, win: u64, tree: u64, ctab: u64 };
 
     fn alloc(m: *Model, bytes: usize) !u64 {
@@ -473,7 +472,8 @@ pub const Model = struct {
         const hk = c.kv_heads;
         const dh = c.head_dim;
         const lin: cuda.qlinear.Linear = .{ .lane = &o.k.lane };
-        if (m.routes) |r| if (r.at + n > r.rows) return error.RoutesOutOfRange; // before any layer is launched (forward has staged the inputs)
+        if (m.routes) |r| if (r.at + n > r.rows) return error.RoutesOutOfRange;
+        if (m.probe) |p| try fprobe.refuse(p, n); // before any layer
         try o.embed(w.embed, m.s.ids, n, c.hidden, m.s.x, m.s.res);
         try o.rms(m.s.res, w.layers[0].input_norm, m.s.x, n, c.hidden, c.eps);
         const slots_e = c.top_k + 1;

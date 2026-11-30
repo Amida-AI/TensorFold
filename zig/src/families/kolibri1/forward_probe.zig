@@ -20,13 +20,17 @@ pub fn bytes(c: Config) usize {
     return rows * sum * 2;
 }
 
+/// Refused before any layer queues a write: an attention probe needs `rows` rows.
+pub fn refuse(p: Probe, n: usize) !void {
+    if (p.attn != 0 and n < rows) return error.ProbeTooShort;
+}
+
 /// After layer 0's router (its inputs are still in place): residual, router logits, attention blocks, device to device.
 pub fn copy(m: anytype, p: Probe, stream: anytype, kn: u64, vn: u64, n: usize) !void {
     const c = m.c;
     try m.d.check(m.d.api.cuMemcpyDtoDAsync_v2(p.res, m.s.res, n * c.hidden * 4, stream), "cuMemcpyDtoDAsync");
     try m.d.check(m.d.api.cuMemcpyDtoDAsync_v2(p.logits, m.s.logits_e, n * c.experts * 4, stream), "cuMemcpyDtoDAsync");
     if (p.attn == 0) return;
-    if (n < rows) return error.ProbeTooShort;
     var at = p.attn;
     for ([_]u64{ m.s.qkv, m.s.q, kn, vn, m.s.att }, widths(c)) |src, w| {
         try m.d.check(m.d.api.cuMemcpyDtoDAsync_v2(at, src, rows * w * 2, stream), "cuMemcpyDtoDAsync");
