@@ -141,3 +141,56 @@ const Dump = struct {
         try check.expect(d.bad == 0, "kolibri1 fixture: {d} arms with a non-finite row or an unwritten or invalid route", .{d.bad});
     }
 };
+
+/// `kolibri-stage SRC LAYER OUT REV`: the real layer repacked to OUT/real, then one 640-row call: layer 0's residual
+/// after attention and its router logits, fp32, to OUT/stage-res.f32 and OUT/stage-logits.f32, with OUT/stage-manifest.
+pub fn stage(gpu: Gpu, src: []const u8, layer_text: []const u8, out_path: []const u8, rev: []const u8) !void {
+    var arena: std.heap.ArenaAllocator = .init(gpu.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const at = try std.fmt.parseInt(usize, layer_text, 10);
+    if (rev.len != 40 or std.mem.indexOfNone(u8, rev, "0123456789abcdef") != null) return error.BadRev;
+    const Source = struct { repository: []const u8, revision: []const u8 };
+    const text = try std.Io.Dir.cwd().readFileAlloc(gpu.io, try std.fmt.allocPrint(a, "{s}/SOURCE.json", .{src}), a, .limited(1 << 20));
+    const source = try std.json.parseFromSliceLeaky(Source, a, text, .{ .ignore_unknown_fields = true });
+    const label = try std.fmt.allocPrint(a, "{s}@{s} layer {d}, embedding and head rows 0-1023", .{ source.repository, source.revision, at });
+    try std.Io.Dir.cwd().createDirPath(gpu.io, out_path);
+    var out = try std.Io.Dir.cwd().openDir(gpu.io, out_path, .{});
+    defer out.close(gpu.io);
+    try out.createDirPath(gpu.io, "real");
+    var dir = try out.openDir(gpu.io, "real", .{});
+    defer dir.close(gpu.io);
+    _ = try fixture.repack(a, gpu.io, src, label, at, 1024, dir);
+    const path = try std.fmt.allocPrint(a, "{s}/real", .{out_path});
+    var rig: Rig = undefined;
+    try rig.init(gpu, path, null, 1024, 2, tokens_n);
+    defer rig.deinit();
+    const c = rig.m.c;
+    var prng = std.Random.DefaultPrng.init(fixture.prompt_seed);
+    const ids = try a.alloc(u32, tokens_n);
+    fixture.prompt(prng.random(), ids, 1024);
+    const res = try cuda.DeviceBuffer.alloc(gpu.d, tokens_n * c.hidden * 4);
+    defer res.free();
+    const logits = try cuda.DeviceBuffer.alloc(gpu.d, tokens_n * c.experts * 4);
+    defer logits.free();
+    rig.m.stage = .{ .res = res.ptr, .logits = logits.ptr };
+    const rows = try a.alloc(usize, tokens_n);
+    for (rows, 0..) |*x, i| x.* = i;
+    try rig.m.forward(rig.ops(), &.{.{ .slot = 0, .p0 = 0, .tokens = ids }}, true, rows, rig.logits.ptr);
+    rig.m.stage = null;
+    try rig.s.synchronize();
+    const res_host = try a.alloc(f32, tokens_n * c.hidden);
+    try res.download(0, std.mem.sliceAsBytes(res_host));
+    const lg_host = try a.alloc(f32, tokens_n * c.experts);
+    try logits.download(0, std.mem.sliceAsBytes(lg_host));
+    var man: std.Io.Writer.Allocating = .init(a);
+    try man.writer.print("kolibri1-stage 1\nrev {s}\nmodel {s}\nlayer {d}\n", .{ rev, source.revision, at });
+    for ([_][]const u8{ "stage-res.f32", "stage-logits.f32" }, [_][]const u8{ std.mem.sliceAsBytes(res_host), std.mem.sliceAsBytes(lg_host) }) |name, bytes| {
+        try out.writeFile(gpu.io, .{ .sub_path = name, .data = bytes });
+        var h: [32]u8 = undefined;
+        Sha256.hash(bytes, &h, .{});
+        try man.writer.print("file {s} {d} {s}\n", .{ name, bytes.len, &std.fmt.bytesToHex(h, .lower) });
+    }
+    try out.writeFile(gpu.io, .{ .sub_path = "stage-manifest", .data = man.written() });
+    check.pass("kolibri1 stage: layer {d} residual and router logits, one {d}-row call, in {s}", .{ at, tokens_n, out_path });
+}

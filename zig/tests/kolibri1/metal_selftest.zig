@@ -186,6 +186,10 @@ pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len >= 3 and std.mem.eql(u8, args[1], "against")) return against(init, args[2..]);
+    if (args.len == 6 and std.mem.eql(u8, args[1], "stage")) {
+        const layer = std.fmt.parseInt(usize, args[4], 10) catch return usageExit();
+        return @import("metal_stage.zig").run(init, args[2], args[3], args[5], layer);
+    }
     if (args.len < 2 or !std.mem.eql(u8, args[1], "selftest")) {
         std.debug.print("{s}", .{usage});
         return 2;

@@ -13,7 +13,7 @@ const n = dump.tokens_n;
 pub const Plant = enum { none, token, route };
 
 /// The manifest's line for `key` `name` (`case NAME SHA`, `file NAME BYTES SHA`): the fields after the name.
-fn field(text: []const u8, key: []const u8, name: []const u8) ?[]const u8 {
+pub fn field(text: []const u8, key: []const u8, name: []const u8) ?[]const u8 {
     var lines = std.mem.tokenizeScalar(u8, text, '\n');
     while (lines.next()) |l| {
         var it = std.mem.tokenizeScalar(u8, l, ' ');
@@ -89,7 +89,7 @@ fn compare(a: std.mem.Allocator, name: []const u8, c: k1.config.Config, gate: bo
 }
 
 /// The manifest's value of the line `key VALUE` (the first such line), or null.
-fn manLine(text: []const u8, key: []const u8) ?[]const u8 {
+pub fn manLine(text: []const u8, key: []const u8) ?[]const u8 {
     var lines = std.mem.tokenizeScalar(u8, text, '\n');
     while (lines.next()) |l| {
         if (l.len > key.len and std.mem.eql(u8, l[0..key.len], key) and l[key.len] == ' ') return l[key.len + 1 ..];

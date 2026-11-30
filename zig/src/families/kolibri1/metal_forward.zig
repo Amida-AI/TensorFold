@@ -20,7 +20,7 @@ pub fn ringSize(rows: usize, window: usize) usize {
 pub var live: usize = 0;
 
 /// Residuals after each layer's attention and MoE halves, fp32 [layers][2][n][D] (n: the call's rows), when given.
-pub const Taps = struct { buf: ?mtl.Buffer = null, picks: ?Picks = null };
+pub const Taps = struct { buf: ?mtl.Buffer = null, picks: ?Picks = null, logits: ?mtl.Buffer = null }; // logits: layer 0 router fp32 [row][experts]
 
 /// Routes u32 [layers][rows][slots]: this call's rows land from row `at` of each layer's `rows`.
 pub const Picks = struct { buf: mtl.Buffer, rows: usize, at: usize };
@@ -164,6 +164,7 @@ pub const Model = struct {
         if (taps) |t| {
             if (t.buf) |b| if (b.length() < c.layers * 2 * n * c.hidden * 4) return error.TapsTooSmall;
             if (t.picks) |pk| if (pk.at + n > pk.rows or pk.buf.length() < c.layers * pk.rows * slots * 4) return error.TapsTooSmall;
+            if (t.logits) |b| if (b.length() < (m.p + n) * c.experts * 4) return error.TapsTooSmall;
         }
         const cb = m.queue.commandBuffer();
         var e = cb.compute(.serial);
@@ -189,6 +190,9 @@ pub const Model = struct {
             };
             try moe.encode(e, m.moe, m.rows, m.route, .{ .buf = m.s.x }, d, n, L.router, L.bias, L.experts, sc, .{ .buf = m.s.mo });
             e.barrier();
+            if (i == 0) if (taps) |t| if (t.logits) |b| {
+                e = tap(cb, e, z[0], b, m.p * c.experts * 4, n * c.experts * 4);
+            };
             const next = if (i + 1 < m.w.layers.len) m.w.layers[i + 1].input_norm else m.w.norm;
             m.glue.addRms(e, .{ .buf = m.s.mo }, .{ .buf = m.s.res }, L.post_moe_norm, next, .{ .buf = m.s.x }, ga);
             e.barrier();
