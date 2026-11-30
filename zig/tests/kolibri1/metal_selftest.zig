@@ -18,6 +18,7 @@ const usage =
     \\         refused unless its manifest names SHA (the full CUDA head, required); each checkpoint dir must be fresh
     \\         matched by sha256; every token and route must equal CUDA's on the -exact cases (others: info);
     \\         plant glue/rows/moe as above, or token:1 / route:1 on the copy of CUDA's dump
+    \\         a CUDA `kolibri-layer` dump instead: its repacked real layer DUMP/real, matched by sha256, gated
     \\Exit 0: every gate passed; 1: a gate failed; 2: usage or setup.
     \\
 ;
