@@ -20,7 +20,10 @@ pub fn ringSize(rows: usize, window: usize) usize {
 pub var live: usize = 0;
 
 /// Residuals after each layer's attention and MoE halves, fp32 [layers][2][n][D] (n: the call's rows), when given.
-pub const Taps = struct { buf: ?mtl.Buffer = null, picks: ?Picks = null, logits: ?mtl.Buffer = null }; // logits: layer 0 router fp32 [row][experts]
+/// logits: layer 0's router fp32 [row][experts]; attn: layer 0's first probe_rows rows of bf16 qkv, q and k after norm
+/// and RoPE, v and the attention output, each block probe_rows rows long (one call from position 0).
+pub const Taps = struct { buf: ?mtl.Buffer = null, picks: ?Picks = null, logits: ?mtl.Buffer = null, attn: ?mtl.Buffer = null };
+pub const probe_rows = 9;
 
 /// Routes u32 [layers][rows][slots]: this call's rows land from row `at` of each layer's `rows`.
 pub const Picks = struct { buf: mtl.Buffer, rows: usize, at: usize };
@@ -165,6 +168,7 @@ pub const Model = struct {
             if (t.buf) |b| if (b.length() < c.layers * 2 * n * c.hidden * 4) return error.TapsTooSmall;
             if (t.picks) |pk| if (pk.at + n > pk.rows or pk.buf.length() < c.layers * pk.rows * slots * 4) return error.TapsTooSmall;
             if (t.logits) |b| if (b.length() < (m.p + n) * c.experts * 4) return error.TapsTooSmall;
+            if (t.attn) |b| if (m.p != 0 or b.length() < probe_rows * (c.qkvDim() + 2 * c.heads * c.head_dim + 2 * c.kv_heads * c.head_dim) * 2) return error.TapsTooSmall;
         }
         const cb = m.queue.commandBuffer();
         var e = cb.compute(.serial);
@@ -183,6 +187,14 @@ pub const Model = struct {
         const sc: moe.Scratch = .{ .logits = .{ .buf = z[0] }, .pick = .{ .buf = z[1] }, .wts = .{ .buf = z[2] }, .bucket = .{ .buf = z[3] }, .members = .{ .buf = z[4] }, .items = .{ .buf = z[5] }, .count = .{ .buf = z[6] }, .act = .{ .buf = z[7] }, .y = .{ .buf = z[8] } };
         for (m.w.layers, 0..) |L, i| {
             try m.attention(e, L, i, n);
+            if (i == 0) if (taps) |t| if (t.attn) |b| { // after o_proj, which leaves qkv, q, the caches and att as they were
+                const dh = c.head_dim;
+                var at: usize = 0;
+                for ([_]mtl.Buffer{ m.s.qkv, m.s.q, m.k[0], m.v[0], m.s.att }, [_]usize{ c.qkvDim(), c.heads * dh, c.kv_heads * dh, c.kv_heads * dh, c.heads * dh }) |src, w| {
+                    e = tap(cb, e, src, b, at, @min(n, probe_rows) * w * 2);
+                    at += probe_rows * w * 2;
+                }
+            };
             m.glue.addRms(e, .{ .buf = m.s.o }, .{ .buf = m.s.res }, L.post_attn_norm, L.pre_moe_norm, .{ .buf = m.s.x }, ga);
             e.barrier();
             if (taps) |t| if (t.buf) |b| {

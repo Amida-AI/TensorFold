@@ -177,7 +177,10 @@ pub fn stage(gpu: Gpu, src: []const u8, layer_text: []const u8, out_path: []cons
     defer logits.free();
     var routes = try cuda.DeviceBuffer.alloc(gpu.d, c.layers * tokens_n * slots * 4);
     defer routes.free();
-    rig.m.probe = .{ .res = res.ptr, .logits = logits.ptr };
+    const blob = kolibri1.forward_probe.rows * (c.qkvDim() + 2 * c.heads * c.head_dim + 2 * c.kv_heads * c.head_dim) * 2;
+    var attn = try cuda.DeviceBuffer.alloc(gpu.d, blob);
+    defer attn.free();
+    rig.m.probe = .{ .res = res.ptr, .logits = logits.ptr, .attn = attn.ptr };
     rig.m.routes = .{ .buf = routes.ptr, .rows = tokens_n, .at = 0 };
     const rows = try a.alloc(usize, tokens_n);
     for (rows, 0..) |*x, i| x.* = i;
@@ -191,9 +194,11 @@ pub fn stage(gpu: Gpu, src: []const u8, layer_text: []const u8, out_path: []cons
     try logits.download(0, std.mem.sliceAsBytes(lg_host));
     const rt_host = try a.alloc(u32, c.layers * tokens_n * slots);
     try routes.download(0, std.mem.sliceAsBytes(rt_host));
+    const at_host = try a.alloc(u8, blob);
+    try attn.download(0, at_host);
     var man: std.Io.Writer.Allocating = .init(a);
     try man.writer.print("kolibri1-stage 1\nrev {s}\nmodel {s}\nlayer {d}\nids {d} {x:0>16}\ncase real {s}\n", .{ rev, source.revision, at, tokens_n, std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(ids)), &std.fmt.bytesToHex(digest, .lower) });
-    for ([_][]const u8{ "stage-res.f32", "stage-logits.f32", "stage-routes.u32" }, [_][]const u8{ std.mem.sliceAsBytes(res_host), std.mem.sliceAsBytes(lg_host), std.mem.sliceAsBytes(rt_host) }) |name, bytes| {
+    for ([_][]const u8{ "stage-res.f32", "stage-logits.f32", "stage-routes.u32", "stage-attn.bf16" }, [_][]const u8{ std.mem.sliceAsBytes(res_host), std.mem.sliceAsBytes(lg_host), std.mem.sliceAsBytes(rt_host), at_host }) |name, bytes| {
         try out.writeFile(gpu.io, .{ .sub_path = name, .data = bytes });
         var h: [32]u8 = undefined;
         Sha256.hash(bytes, &h, .{});

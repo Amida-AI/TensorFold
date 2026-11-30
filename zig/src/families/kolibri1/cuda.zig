@@ -10,6 +10,7 @@ pub const weights = @import("weights.zig");
 pub const tree = @import("tree.zig");
 pub const kernels = @import("kernels.zig");
 pub const forward = @import("forward.zig");
+pub const forward_probe = @import("forward_probe.zig");
 pub const rounds = @import("rounds.zig");
 pub const snap = @import("snap.zig");
 pub const backend = @import("backend.zig");

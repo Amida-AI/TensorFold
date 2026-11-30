@@ -73,6 +73,10 @@ pub fn run(init: std.process.Init, dump_path: []const u8, rev: []const u8, model
     const cuda_res = std.mem.bytesAsSlice(f32, try vs.load(a, io, dd, man, "stage-res.f32", n * c.hidden * 4));
     const cuda_lg = std.mem.bytesAsSlice(f32, try vs.load(a, io, dd, man, "stage-logits.f32", n * c.experts * 4));
     const cuda_routes = std.mem.bytesAsSlice(u32, try vs.load(a, io, dd, man, "stage-routes.u32", c.layers * n * slots * 4));
+    const blob = fwd.probe_rows * (c.qkvDim() + 2 * c.heads * c.head_dim + 2 * c.kv_heads * c.head_dim) * 2;
+    const cuda_attn = std.mem.bytesAsSlice(u16, try vs.load(a, io, dd, man, "stage-attn.bf16", blob));
+    const attn_buf = try device.buffer(blob, mtl.ResourceOptions.shared);
+    defer attn_buf.deinit();
     const res_buf = try device.buffer(c.layers * 2 * n * c.hidden * 4, mtl.ResourceOptions.shared);
     defer res_buf.deinit();
     const lg_buf = try device.buffer(n * c.experts * 4, mtl.ResourceOptions.shared);
@@ -82,7 +86,7 @@ pub fn run(init: std.process.Init, dump_path: []const u8, rev: []const u8, model
     @memset(picks_buf.slice(u32, c.layers * n * slots), fixture.poison);
     var model_m = try fwd.Model.init(gpa, device, &w, n, n, .{});
     defer model_m.deinit();
-    _ = try model_m.forward(ids, true, .{ .buf = res_buf, .picks = .{ .buf = picks_buf, .rows = n, .at = 0 }, .logits = lg_buf });
+    _ = try model_m.forward(ids, true, .{ .buf = res_buf, .picks = .{ .buf = picks_buf, .rows = n, .at = 0 }, .logits = lg_buf, .attn = attn_buf });
     const mres = res_buf.slice(f32, n * c.hidden)[0 .. n * c.hidden];
     const mlg = lg_buf.slice(f32, n * c.experts);
     const mpk = picks_buf.slice(u32, c.layers * n * slots)[0 .. c.layers * n * slots];
@@ -96,6 +100,7 @@ pub fn run(init: std.process.Init, dump_path: []const u8, rev: []const u8, model
             if (first_pick == null) first_pick = r;
         }
     }
+    attnReport(c, attn_buf.slice(u16, blob / 2), cuda_attn);
     report("residual", mres, cuda_res, c.hidden);
     report("router logits", mlg, cuda_lg, c.experts);
     std.debug.print("info picks layer 0: rows differing {d} of {d}\n", .{ pick_rows, n });
@@ -105,6 +110,73 @@ pub fn run(init: std.process.Init, dump_path: []const u8, rev: []const u8, model
     printTop("Metal", mlg[r * c.experts ..][0..c.experts], bias, c.top_k);
     printTop("CUDA ", cuda_lg[r * c.experts ..][0..c.experts], bias, c.top_k);
     return 0;
+}
+
+fn bf(x: u16) f64 {
+    return @as(f32, @bitCast(@as(u32, x) << 16));
+}
+
+/// Layer 0's attention blocks (rows 0..probe_rows-1) side by side, then row 1 recomputed in f64 from each side's own
+/// q, k and v: scores, probabilities and output against that side's attention output.
+fn attnReport(c: k1.config.Config, mine: []const u16, theirs: []const u16) void {
+    const dh = c.head_dim;
+    const p = fwd.probe_rows;
+    const widths = [_]usize{ c.qkvDim(), c.heads * dh, c.kv_heads * dh, c.kv_heads * dh, c.heads * dh };
+    const names = [_][]const u8{ "qkv (raw projections)", "q after norm and RoPE", "k after norm and RoPE", "v", "attention output" };
+    var off: [5]usize = undefined;
+    var at: usize = 0;
+    for (widths, 0..) |w, b| {
+        off[b] = at;
+        var rows: usize = 0;
+        var first: usize = p;
+        var worst: f64 = 0;
+        for (0..p) |r| {
+            const x = mine[at + r * w ..][0..w];
+            const y = theirs[at + r * w ..][0..w];
+            if (!std.mem.eql(u16, x, y)) {
+                rows += 1;
+                first = @min(first, r);
+            }
+            for (x, y) |u, v| worst = @max(worst, @abs(bf(u) - bf(v)));
+        }
+        std.debug.print("info attn {s}: rows differing {d} of {d}, first row {d}, max abs diff {e:.3}\n", .{ names[b], rows, p, first, worst });
+        at += p * w;
+    }
+    const scale = 1.0 / @sqrt(@as(f64, @floatFromInt(dh)));
+    const group = c.heads / c.kv_heads;
+    for ([_][]const u16{ mine, theirs }, [_][]const u8{ "Metal", "CUDA " }) |side, who| {
+        var worst: f64 = 0;
+        var worst_h: usize = 0;
+        var sc: [2]f64 = undefined;
+        for (0..c.heads) |h| {
+            const g = h / group;
+            const q = side[off[1] + (1 * c.heads + h) * dh ..][0..dh];
+            var s: [2]f64 = undefined;
+            for (0..2) |j| {
+                const k = side[off[2] + (j * c.kv_heads + g) * dh ..][0..dh];
+                var dot: f64 = 0;
+                for (q, k) |x, y| dot += bf(x) * bf(y);
+                s[j] = dot * scale;
+            }
+            const mx = @max(s[0], s[1]);
+            const e0 = @exp(s[0] - mx);
+            const e1 = @exp(s[1] - mx);
+            for (0..dh) |d| {
+                const v0 = bf(side[off[3] + (0 * c.kv_heads + g) * dh + d]);
+                const v1 = bf(side[off[3] + (1 * c.kv_heads + g) * dh + d]);
+                const want = (e0 * v0 + e1 * v1) / (e0 + e1);
+                const got = bf(side[off[4] + (1 * c.heads + h) * dh + d]);
+                if (@abs(got - want) > worst) {
+                    worst = @abs(got - want);
+                    worst_h = h;
+                    sc = s;
+                }
+            }
+        }
+        const e1 = @exp(sc[1] - @max(sc[0], sc[1]));
+        const e0 = @exp(sc[0] - @max(sc[0], sc[1]));
+        std.debug.print("info row 1 {s}: own attention output vs f64 from own q, k, v: max abs {e:.3} at head {d} (scores {d:.6} {d:.6}, probs {d:.6} {d:.6})\n", .{ who, worst, worst_h, sc[0], sc[1], e0 / (e0 + e1), e1 / (e0 + e1) });
+    }
 }
 
 /// Rows whose bits differ, the first such row and the largest absolute difference.
