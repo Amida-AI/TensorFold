@@ -33,3 +33,27 @@ pub const cuda = [_]registry.CudaRecord{
 pub const cuda_132 = [_]registry.Override{};
 /// nvcc 13.3's: none here, as later_pending reads 13.3 from measurements/pending_133.zig (all nine launches).
 pub const cuda_133 = [_]registry.Override{};
+
+/// The prompt gate forms await CUDA compiler resource measurements.
+pub const cuda_pending = [_]registry.CudaRecord{
+    .{
+        .launch = .{
+            .name = "inkling2_loop_math tf_ink2_loop_gate_down_prompt",
+            .symbol = "tf_ink2_loop_gate_down_prompt",
+            .image = "inkling2_loop_math",
+            .threads = 256,
+            .min_sm = 80,
+        },
+        .usage = registry.none,
+    },
+    .{
+        .launch = .{
+            .name = "inkling2_loop_math tf_ink2_loop_gate_down_prompt_roles",
+            .symbol = "tf_ink2_loop_gate_down_prompt_roles",
+            .image = "inkling2_loop_math",
+            .threads = 256,
+            .min_sm = 80,
+        },
+        .usage = registry.none,
+    },
+};

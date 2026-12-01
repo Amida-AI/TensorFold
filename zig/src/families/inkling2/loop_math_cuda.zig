@@ -25,8 +25,10 @@ pub const Kernels = struct {
     ar_fn: cuda.Function,
     messages_fn: cuda.Function,
     gate_down_fn: cuda.Function,
+    gate_down_prompt_fn: cuda.Function,
     gate_up_fn: cuda.Function,
     gate_down_roles_fn: cuda.Function,
+    gate_down_prompt_roles_fn: cuda.Function,
     gate_up_roles_fn: cuda.Function,
     project_qkv_fn: cuda.Function,
     qkv_rows_fns: [3]cuda.Function, // decode QKV for at most 1, 4 and 16 rows
@@ -41,8 +43,10 @@ pub const Kernels = struct {
             .ar_fn = try mod.function("tf_ink2_loop_ar"),
             .messages_fn = try mod.function("tf_ink2_loop_messages"),
             .gate_down_fn = try mod.function("tf_ink2_loop_gate_down"),
+            .gate_down_prompt_fn = try mod.function("tf_ink2_loop_gate_down_prompt"),
             .gate_up_fn = try mod.function("tf_ink2_loop_gate_up"),
             .gate_down_roles_fn = try mod.function("tf_ink2_loop_gate_down_roles"),
+            .gate_down_prompt_roles_fn = try mod.function("tf_ink2_loop_gate_down_prompt_roles"),
             .gate_up_roles_fn = try mod.function("tf_ink2_loop_gate_up_roles"),
             .project_qkv_fn = try mod.function("tf_ink2_loop_project_qkv"),
             .qkv_rows_fns = .{
@@ -121,11 +125,27 @@ pub fn gate(
 /// The down half alone: `pairs` rank pairs from the first (all 32 in `gate`; fewer only for a contract control).
 pub fn gateDown(k: *const Kernels, s: cuda.Stream, state_f32: u64, message_f32: u64, down_bf16: u64, zeta_bf16: u64, rows: usize, pairs: usize, c: usize, eps: f32) !void {
     if (rows == 0 or c == 0 or pairs == 0 or pairs > rank / 2) return error.Inkling2LoopGateShape;
+    const at = [4]u64{ state_f32, message_f32, down_bf16, zeta_bf16 };
+    if (gateDownPrompt(rows, pairs, c, at)) return launchDown(k.gate_down_prompt_fn, s, at, rows, 1, c, eps);
+    return gateDownPerPair(k, s, at, rows, pairs, c, eps);
+}
+
+fn gateDownPrompt(rows: usize, pairs: usize, c: usize, at: [4]u64) bool {
+    if (rows <= 128 or pairs != rank / 2 or c == 0 or c > 2304) return false;
+    for (at) |p| if (p % 16 != 0) return false;
+    return true;
+}
+
+pub fn gateDownPerPair(k: *const Kernels, s: cuda.Stream, at: [4]u64, rows: usize, pairs: usize, c: usize, eps: f32) !void {
+    return launchDown(k.gate_down_fn, s, at, rows, pairs, c, eps);
+}
+
+fn launchDown(f: cuda.Function, s: cuda.Stream, at: [4]u64, rows: usize, y: usize, c: usize, eps: f32) !void {
     var a: cuda.Args = .{};
-    for ([_]u64{ state_f32, message_f32, down_bf16, zeta_bf16 }) |v| a.add(v);
+    for (at) |v| a.add(v);
     a.add(int(c));
     a.add(eps);
-    try go(k.gate_down_fn, s, .{ .x = @intCast(rows), .y = @intCast(pairs) }, 256, &a);
+    try go(f, s, .{ .x = @intCast(rows), .y = @intCast(y) }, 256, &a);
 }
 
 /// The up half: forget/gain from zeta and the four-step output, 64 columns a block.
@@ -172,7 +192,13 @@ pub fn gateRoles(k: *const Kernels, s: cuda.Stream, roles: []const GateRole, row
     var a: cuda.Args = .{};
     a.add(g);
     const z: u32 = @intCast(roles.len);
-    try go(k.gate_down_roles_fn, s, .{ .x = @intCast(rows), .y = @intCast(pairs), .z = z }, 256, &a);
+    var prompt = true;
+    for (roles) |r| {
+        const at = [4]u64{ r.state_f32, r.message_f32, r.down_bf16, r.zeta_bf16 };
+        prompt = prompt and gateDownPrompt(rows, pairs, c, at);
+    }
+    const down = if (prompt) k.gate_down_prompt_roles_fn else k.gate_down_roles_fn;
+    try go(down, s, .{ .x = @intCast(rows), .y = if (prompt) 1 else @intCast(pairs), .z = z }, 256, &a);
     try go(k.gate_up_roles_fn, s, .{ .x = @intCast(rows), .y = @intCast((c + 63) / 64), .z = z }, 64, &a);
 }
 
@@ -236,5 +262,20 @@ test "loop math argument ABI and message role offsets" {
         const at = base + role * c;
         const queries = @as(usize, 2 * j + @as(usize, @intFromBool(i == 2 or i == 3))) * c;
         try std.testing.expect(at >= base and queries < 24 * c);
+    }
+}
+
+test "gate down prompt keeps the decode, partial-rank, oversized and misaligned calls on the legacy launch" {
+    const t = std.testing;
+    const at: [4]u64 = @splat(256);
+    for ([_]usize{ 1, 16, 17, 128 }) |rows| try t.expect(!gateDownPrompt(rows, 32, 2304, at));
+    for ([_]usize{ 129, 2048 }) |rows| try t.expect(gateDownPrompt(rows, 32, 2304, at));
+    try t.expect(gateDownPrompt(129, 32, 257, at));
+    try t.expect(!gateDownPrompt(129, 31, 2304, at));
+    try t.expect(!gateDownPrompt(129, 32, 2305, at));
+    for (0..at.len) |i| {
+        var misaligned = at;
+        misaligned[i] += 4;
+        try t.expect(!gateDownPrompt(129, 32, 2304, misaligned));
     }
 }
