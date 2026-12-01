@@ -10,8 +10,8 @@ const fixture = k1.fixture;
 const dump = fixture.dump;
 const fs = fixture.sel;
 
-/// Host plants on Metal's copy of CUDA's dump: row 0's token moved, or layer 0 row 0's picks 2 and 3 swapped.
-pub const Plant = enum { none, token, route };
+/// Host plants: CUDA's row 0 token moved, its layer 0 row 0 picks 2 and 3 swapped, or a K bit only B's calls flip.
+pub const Plant = enum { none, token, route, cache };
 
 /// The manifest's line for `key` `name` (`case NAME SHA`, `file NAME BYTES SHA`): the fields after the name.
 fn field(text: []const u8, key: []const u8, name: []const u8) ?[]const u8 {
@@ -84,6 +84,31 @@ fn compare(a: std.mem.Allocator, name: []const u8, c: k1.config.Config, n: usize
     return ok or !gate;
 }
 
+/// Metal's own arms on every case, every row: bit-equal logits and identical ordered routes.
+fn selfSame(name: []const u8, c: k1.config.Config, n: usize, a_lg: []const f32, b_lg: []const f32, a_rt: []const u32, b_rt: []const u32) bool {
+    const v = c.vocab;
+    const slots = c.top_k + 1;
+    var bits: usize = 0;
+    var routes: usize = 0;
+    for (0..n) |r| {
+        const x = std.mem.sliceAsBytes(a_lg[r * v ..][0..v]);
+        const y = std.mem.sliceAsBytes(b_lg[r * v ..][0..v]);
+        if (!std.mem.eql(u8, x, y)) {
+            if (bits == 0) std.debug.print("  row {d}: first value off at byte {d}\n", .{ r, std.mem.indexOfDiff(u8, x, y).? });
+            bits += 1;
+        }
+        for (0..c.layers) |l| {
+            const i = (l * n + r) * slots;
+            if (std.mem.eql(u32, a_rt[i..][0..slots], b_rt[i..][0..slots])) continue;
+            if (routes == 0) std.debug.print("  layer {d} row {d}: A's route {any}, B's {any}\n", .{ l, r, a_rt[i..][0..slots], b_rt[i..][0..slots] });
+            routes += 1;
+        }
+    }
+    const ok = bits == 0 and routes == 0;
+    std.debug.print("{s} {s}: logits differ in bits on {d} of {d} rows, routes on {d} of {d} rows x layers\n", .{ if (ok) "PASS" else "FAIL", name, bits, n, routes, n * c.layers });
+    return ok;
+}
+
 /// Each manifest case: checkpoint rewritten, matched to CUDA's, A and B compared; the dump must be at `expect_rev`.
 pub fn run(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dump_path: []const u8, expect_rev: []const u8, base: []const u8, ctl: fwd.Ctl, plant: Plant) !bool {
     var dd = try std.Io.Dir.cwd().openDir(io, dump_path, .{});
@@ -111,6 +136,7 @@ pub fn run(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dump_path: 
     defer k1.sel.keep_scores = false;
     var ok = try fp4Rows(a, gpa, io, dd, man, device, ctl.fp4);
     ok = try selRows(a, gpa, io, dd, man, device, ctl.sel) and ok;
+    exact.plant_cache = plant == .cache;
     for (dump.cases) |cs| {
         const n = cs.tokens;
         const path = try std.fmt.allocPrint(a, "{s}/{s}", .{ base, cs.name });
@@ -139,6 +165,7 @@ pub fn run(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dump_path: 
         }
         const picks_buf = try device.buffer(len * 4, mtl.ResourceOptions.shared);
         defer picks_buf.deinit();
+        var arm_a: struct { lg: []const f32 = &.{}, rt: []const u32 = &.{} } = .{};
         for ([_][]const u8{ "A", "B" }, [_]usize{ n, dump.chunk }, [_]usize{ n, cs.singles }) |arm, chunk, singles| {
             @memset(picks_buf.slice(u32, len), fixture.poison); // fresh per arm: a missed copy shows as poison
             var model = try fwd.Model.init(gpa, device, &w, n, chunk, ctl);
@@ -155,6 +182,7 @@ pub fn run(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dump_path: 
             }
             const mine = try exact.run(a, &model, ids[0..n], chunk, singles, null, picks_buf, tops);
             const my_routes = try a.dupe(u32, picks_buf.slice(u32, len));
+            if (chunk == n) arm_a = .{ .lg = mine, .rt = my_routes };
             const lg = try load(a, io, dd, man, try std.fmt.allocPrint(a, "{s}-{s}.logits", .{ cs.name, arm }), n * c.vocab * 4);
             const rt = try load(a, io, dd, man, try std.fmt.allocPrint(a, "{s}-{s}.routes", .{ cs.name, arm }), len * 4);
             const theirs = std.mem.bytesAsSlice(f32, lg);
@@ -170,6 +198,13 @@ pub fn run(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dump_path: 
             const rr: Routes = .{ .mine = my_routes, .theirs = their_routes, .n = n, .slots = c.top_k + 1 };
             if (tops) |t| ok = try picks(a, io, dd, man, cs.name, arm, t, &model, cs.exact, rr) and ok;
         }
+        // B's calls on A's ring (max_rows n: no wrap), so every row adds the same keys in A's slots and fp32 order
+        @memset(picks_buf.slice(u32, len), fixture.poison);
+        var b_ring = try fwd.Model.init(gpa, device, &w, n, n, ctl);
+        defer b_ring.deinit();
+        const b_lg = try exact.run(a, &b_ring, ids[0..n], dump.chunk, cs.singles, null, picks_buf, null);
+        const ab = try std.fmt.allocPrint(a, "{s} Metal A == B (B's calls on A's ring)", .{cs.name});
+        ok = selfSame(ab, c, n, arm_a.lg, b_lg, arm_a.rt, picks_buf.slice(u32, len)) and ok;
     }
     return ok;
 }

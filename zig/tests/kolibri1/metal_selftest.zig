@@ -20,7 +20,8 @@ const usage =
     \\         plant glue/rows/moe as above, fp4:1-3 (NVFP4 ties away, reciprocal, none), kv:1 (a 1.1 reader on the
     \\         layer before its source), sel:1-5 (selection: Q not rounded, heads reversed, ties to the higher ID,
     \\         bf16 keys, a pick short), policy:1-3 (a local key short, a sink short, local and sink swapped),
-    \\         or token:1 / route:1 on the copy of CUDA's dump
+    \\         token:1 / route:1 on the copy of CUDA's dump, or cache:1 (a K bit flipped by each call past
+    \\         position 0, so only B's calls carry it: Metal A == B must fail)
     \\Exit 0: every gate passed; 1: a gate failed; 2: usage or setup.
     \\
 ;
@@ -160,7 +161,7 @@ fn against(init: std.process.Init, args: []const [:0]const u8) !u8 {
         } else if (std.mem.eql(u8, args[i], "--rev")) {
             expect = args[i + 1];
         } else if (std.mem.eql(u8, args[i], "--plant")) {
-            if (std.mem.eql(u8, args[i + 1], "token:1")) host = .token else if (std.mem.eql(u8, args[i + 1], "route:1")) host = .route else {
+            if (std.mem.eql(u8, args[i + 1], "token:1")) host = .token else if (std.mem.eql(u8, args[i + 1], "route:1")) host = .route else if (std.mem.eql(u8, args[i + 1], "cache:1")) host = .cache else {
                 const p = plant(args[i + 1]) catch return usageExit();
                 if (p.host != .none) return usageExit();
                 ctl = p.ctl;
