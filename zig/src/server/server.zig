@@ -254,6 +254,16 @@ pub const Server = struct {
             const trail = try text.encode(a, "\n\n", false);
             srv.think_close = try std.mem.concat(a, u32, &.{ lead, &.{end}, trail });
             srv.think_close_end = end;
+        } else if (text.vtable.format == .inkling) {
+            if (text.tokenId("<|end_message|>")) |end_tok| {
+                if (text.tokenId("<|message_model|>")) |mdl_tok| {
+                    if (text.tokenId("<|content_text|>")) |txt_tok| {
+                        const lead = try text.encode(a, "\nI have finished thinking and will now state the final answer directly.", false);
+                        srv.think_close = try std.mem.concat(a, u32, &.{ lead, &.{ end_tok, mdl_tok, txt_tok } });
+                        srv.think_close_end = txt_tok;
+                    }
+                }
+            }
         }
         srv.info.thinking_applicable = srv.close_id != null;
         srv.info.thinking_switch = try @import("prompt.zig").thinkingSwitch(srv);

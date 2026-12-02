@@ -491,7 +491,7 @@ pub const HfText = struct {
             return .{ .text = final_joined, .spans = spans };
         }
         if (t.inkling and !options.enable_thinking and options.add_generation_prompt) {
-            const suffix = if (declared) "<|message_model|><|content_thinking|><|end_message|>" else "<|message_model|><|content_text|>";
+            const suffix = if (declared) "<|message_model|><|content_thinking|><|end_message|>" else "<|message_model|><|content_thinking|><|end_message|><|message_model|><|content_text|>";
             return .{ .text = try std.mem.concat(a, u8, &.{ out.s, suffix }), .spans = out.spans };
         }
         return .{ .text = out.s, .spans = out.spans };

@@ -226,7 +226,12 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
         if (srv.think_close.len > 0) request.loop_guard = srv.config.loop_guard;
         request.loop_stop = request.loop_guard and srv.config.loop_stop;
         if ((budget > 0 or request.loop_guard) and srv.think_close.len > 0) {
-            if (budget > 0) request.think_budget = @intCast(@min(budget, std.math.maxInt(u32)));
+            if (budget > 0) {
+                request.think_budget = @intCast(@min(budget, std.math.maxInt(u32)));
+            } else if (request.loop_guard and srv.text.vtable.format == .inkling and request.max_tokens >= 1536) {
+                const res: u32 = @min(@as(u32, 1024), @max(@as(u32, 512), request.max_tokens / 12));
+                request.think_budget = request.max_tokens - res;
+            }
             request.think_close = srv.think_close;
             request.think_end = srv.think_close_end;
         }

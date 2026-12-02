@@ -20,4 +20,4 @@ export LD_LIBRARY_PATH="$LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 exec "$BIN" serve "$MODEL" \
   --host "$HOST" --port "$PORT" \
   --parallel "$PARALLEL" --context "$CTX" \
-  --kv-cache "$KV_DTYPE" --no-drafts "$@"
+  --kv-cache "$KV_DTYPE" --loop-guard --no-drafts "$@"
