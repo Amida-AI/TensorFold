@@ -17,6 +17,8 @@ struct TqGroup {
     const half*    gain_up;    // [n_exp][d_ff]
     const half*    gain_down;  // [n_exp][H]
     const float*   sign_ff;    // [d_ff]
+    const half*    col_gu;     // optional [n_exp][H] F16 rotated column scale
+    const half*    col_dn;     // optional [n_exp][d_ff] F16 rotated column scale
     uint64_t       nb_gu;      // bytes per expert in w_gate / w_up
     uint64_t       nb_dn;      // bytes per expert in w_down
     int            ida;        // first expert index in this group
@@ -33,6 +35,7 @@ struct TqLayerArgs {
     int          max_d_ff;     // max d_ff across groups (multiple of 64)
     float        gate_cap;
     float        up_cap;
+    int          has_col;
 };
 
 static __device__ __forceinline__ int tq_dp4a_us(const uint32_t a, const int b, const int c) {
@@ -122,6 +125,42 @@ extern "C" __global__ void __launch_bounds__(32) tf_ink2_tq_rot_bf16_q8(
     tq_quant16_write(a1, lane, xq, xsc, xzs, row_off + b * 64 + 32, sc_base, 1);
 }
 
+// Kernel 1b: Rotate BF16 input [rows, H] per (token, slot) pair with per-expert col_gu -> Q8 [pairs, H].
+// Grid: (H/64, pairs), Block: 32.
+extern "C" __global__ void __launch_bounds__(32) tf_ink2_tq_rot_bf16_col_q8(
+    const uint16_t* __restrict__ x,
+    const int* __restrict__ pick,
+    const TqLayerArgs a,
+    int* __restrict__ xq,
+    float* __restrict__ xsc,
+    int* __restrict__ xzs,
+    const int topk
+) {
+    const int b = blockIdx.x;
+    const int p = blockIdx.y;
+    const int lane = threadIdx.x & 31;
+    if (b * 64 >= a.H) return;
+    const int e = pick[p];
+    const int gi = tq_find_group(a, e);
+    if (gi < 0) return;
+    const TqGroup& g = a.g[gi];
+    const int row = p / topk;
+    const uint16_t* xi = x + static_cast<size_t>(row) * a.H + b * 64;
+    float a0 = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(xi + lane)) * a.sign_in[b * 64 + lane];
+    float a1 = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(xi + 32 + lane)) * a.sign_in[b * 64 + 32 + lane];
+    tq_fwht64(a0, a1, lane);
+    if (g.col_gu != nullptr) {
+        const int el = e - g.ida;
+        const half* ce = g.col_gu + static_cast<size_t>(el) * a.H + b * 64;
+        a0 *= __half2float(ce[lane]);
+        a1 *= __half2float(ce[32 + lane]);
+    }
+    const size_t q_base = static_cast<size_t>(p) * a.H + b * 64;
+    const size_t sc_base = static_cast<size_t>(p) * (a.H >> 4) + static_cast<size_t>(b) * 4;
+    tq_quant16_write(a0, lane, xq, xsc, xzs, q_base, sc_base, 0);
+    tq_quant16_write(a1, lane, xq, xsc, xzs, q_base + 32, sc_base, 1);
+}
+
 // Kernel 2: Rotate FP32 activation [pairs, max_d_ff] using each pair's group d_ff and sign_ff.
 // Grid: (max_d_ff/64, pairs), Block: 32.
 extern "C" __global__ void __launch_bounds__(32) tf_ink2_tq_rot_act_q8(
@@ -144,6 +183,12 @@ extern "C" __global__ void __launch_bounds__(32) tf_ink2_tq_rot_act_q8(
     float a0 = xi[lane] * g.sign_ff[b * 64 + lane];
     float a1 = xi[32 + lane] * g.sign_ff[b * 64 + 32 + lane];
     tq_fwht64(a0, a1, lane);
+    if (g.col_dn != nullptr) {
+        const int el = pick[p] - g.ida;
+        const half* ce = g.col_dn + static_cast<size_t>(el) * g.d_ff + b * 64;
+        a0 *= __half2float(ce[lane]);
+        a1 *= __half2float(ce[32 + lane]);
+    }
     const size_t sc_base = static_cast<size_t>(p) * (a.max_d_ff >> 4) + static_cast<size_t>(b) * 4;
     tq_quant16_write(a0, lane, aq, asc, azs, row_off + b * 64, sc_base, 0);
     tq_quant16_write(a1, lane, aq, asc, azs, row_off + b * 64 + 32, sc_base, 1);
@@ -289,7 +334,7 @@ __device__ void tq_gu_decode_impl(
     const int part = warp % KS;
     const int strip = blockIdx.x * SPB + sl;
     const int p = blockIdx.y;
-    const int t = p / topk;
+    const int t = a.has_col ? p : (p / topk);
     const int e = pick[p];
     const int gi = tq_find_group(a, e);
     if (gi < 0) return;
@@ -564,7 +609,7 @@ extern "C" __global__ void __launch_bounds__(128) tf_ink2_tq_gu_prompt(
     for (int k = 0; k < TQ_PROMPT_TILE; ++k) {
         const int pid = (k < m) ? members[first + k] : 0;
         pair_ids[k] = pid;
-        tok_ids[k] = pid / topk;
+        tok_ids[k] = a.has_col ? pid : (pid / topk);
     }
 
     const int el = e - g.ida;

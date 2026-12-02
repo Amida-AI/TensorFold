@@ -99,6 +99,7 @@ pub const Weights = struct {
     cross_kv: u64 = 0,
     ones: u64 = 0, // fp32 [max taps] of 1.0: dense rows' scaled form rounds the dynamic taps to bf16
     has_tq: bool = false,
+    has_tq_col: bool = false,
     buffers: std.ArrayList(DeviceBuffer) = .empty,
     bytes: usize = 0,
 

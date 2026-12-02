@@ -306,7 +306,21 @@ fn uploadGlobalConv(w: *wts.Weights, d: *const cuda.Driver, t: gguf.Tensor) !u64
     return uploadRaw(w, d, std.mem.sliceAsBytes(out));
 }
 
-/// Load Inkling 2 Small (config.json + TQ GGUF shard(s)) into Weights.
+/// True when `dir` contains at least one non-mmproj/non-draft .gguf shard.
+pub fn hasGguf(io: std.Io, dir: []const u8) bool {
+    var d = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch return false;
+    defer d.close(io);
+    var it = d.iterate();
+    while (it.next(io) catch null) |e| {
+        if (e.kind != .file and e.kind != .sym_link) continue;
+        if (!std.mem.endsWith(u8, e.name, ".gguf")) continue;
+        if (std.mem.startsWith(u8, e.name, "mmproj") or std.mem.indexOf(u8, e.name, "DSpark") != null or std.mem.indexOf(u8, e.name, "draft") != null) continue;
+        return true;
+    }
+    return false;
+}
+
+/// Load Inkling 2 (Small or Looped Mini, config.json + TQ GGUF shard(s)) into Weights.
 pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []const u8) !wts.Weights {
     const cfg_path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
     defer gpa.free(cfg_path);
@@ -317,7 +331,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []co
         std.log.err("inkling2 small: {s}", .{why.text()});
         return e;
     };
-    if (c.text.loop != null) return error.Inkling2SmallLooped;
+    // Supports both non-looped Inkling 2 Small and looped Inkling 2 Mini / 594B-Looped!
 
     var gs = try GgufSet.open(gpa, io, dir);
     defer gs.deinit();
@@ -342,6 +356,27 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []co
     w.norm = try uploadBf16(&w, d, try gs.get("output_norm.weight", .{}));
     w.output_query = try uploadF32(&w, d, try gs.get("output_res_query.weight", .{}));
     w.ones = try uploadRaw(&w, d, std.mem.sliceAsBytes(&@as([64]f32, @splat(1.0))));
+
+    // Cross-pass message queries for inkling2_loop (packed into cross_main [q, mlp] and cross_kv [k, v])
+    if (t.loop) |lp| {
+        const n_core: usize = lp.end - lp.start;
+        const cm = try gpa.alloc(f32, n_core * 2 * h);
+        defer gpa.free(cm);
+        const ckv = try gpa.alloc(f32, n_core * 2 * h);
+        defer gpa.free(ckv);
+        for (0..n_core) |j| {
+            const mq_t = try gs.get("blk.{d}.loop_msg_query.weight", .{lp.start + j});
+            const mq = try decodeToF32(gpa, mq_t);
+            defer gpa.free(mq);
+            if (mq.len != 4 * h) return error.Inkling2WeightMap;
+            @memcpy(cm[(2 * j + 0) * h ..][0..h], mq[0 * h ..][0..h]);
+            @memcpy(ckv[(2 * j + 0) * h ..][0..h], mq[1 * h ..][0..h]);
+            @memcpy(ckv[(2 * j + 1) * h ..][0..h], mq[2 * h ..][0..h]);
+            @memcpy(cm[(2 * j + 1) * h ..][0..h], mq[3 * h ..][0..h]);
+        }
+        w.cross_main = try uploadRaw(&w, d, std.mem.sliceAsBytes(cm));
+        w.cross_kv = try uploadRaw(&w, d, std.mem.sliceAsBytes(ckv));
+    }
 
     // Output head (unpadded_vocab rows -> bf16x or BF16 lane)
     {
@@ -454,6 +489,12 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []co
                 std.log.err("inkling2 small gguf: missing tq.sign.{d}", .{d_ff});
                 return error.Inkling2WeightMap;
             };
+            const col_gu_ptr: u64 = if (gs.getOpt("blk.{d}.ffn_gate_up_exps{s}.tq_col", .{ i, sfx })) |ct| try uploadRaw(&w, d, ct.bytes) else 0;
+            const col_dn_ptr: u64 = if (gs.getOpt("blk.{d}.ffn_down_exps{s}.tq_col", .{ i, sfx })) |ct| try uploadRaw(&w, d, ct.bytes) else 0;
+            if (col_gu_ptr != 0) {
+                tq_args.has_col = 1;
+                w.has_tq_col = true;
+            }
             const gi: usize = @intCast(tq_args.n_groups);
             tq_args.g[gi] = .{
                 .w_gate = try uploadRaw(&w, d, wg_t.bytes),
@@ -463,6 +504,8 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []co
                 .gain_up = try uploadRaw(&w, d, gu_t.bytes),
                 .gain_down = try uploadRaw(&w, d, gd_t.bytes),
                 .sign_ff = sign_ff,
+                .col_gu = col_gu_ptr,
+                .col_dn = col_dn_ptr,
                 .nb_gu = wg_t.bytes.len / n_exp,
                 .nb_dn = wd_t.bytes.len / n_exp,
                 .ida = @intCast(ida),
@@ -491,6 +534,18 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []co
             .attn_query = if (i > 0) try uploadF32(&w, d, try gs.get("blk.{d}.attn_res_query.weight", .{i})) else 0,
             .mlp_query = try uploadF32(&w, d, try gs.get("blk.{d}.ffn_res_query.weight", .{i})),
             .experts = .{ .format = .nvfp4, .up = 0, .down = 0, .width = t.expert_inter, .dims = h, .experts = n_kept },
+            .controllers = if (t.loop) |lp| (if (i >= lp.start and i < lp.end) blk_ctl: {
+                const ctl_names = [4][]const u8{ "q", "k", "v", "ffn" };
+                var cs: [4]wts.Controller = undefined;
+                inline for (ctl_names, 0..) |cn, ck| {
+                    cs[ck] = .{
+                        .down = try uploadBf16(&w, d, try gs.get("blk.{d}.loop_" ++ cn ++ "_ctrl_down.weight", .{i})),
+                        .forget = try uploadBf16(&w, d, try gs.get("blk.{d}.loop_" ++ cn ++ "_ctrl_forget.weight", .{i})),
+                        .gain = try uploadBf16(&w, d, try gs.get("blk.{d}.loop_" ++ cn ++ "_ctrl_gain.weight", .{i})),
+                    };
+                }
+                break :blk_ctl cs;
+            } else null) else null,
             .tq = tq_args,
             .n_kept = @intCast(n_kept),
         };

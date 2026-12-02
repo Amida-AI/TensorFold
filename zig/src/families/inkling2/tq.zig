@@ -13,6 +13,8 @@ pub const Group = extern struct {
     gain_up: u64 = 0,
     gain_down: u64 = 0,
     sign_ff: u64 = 0,
+    col_gu: u64 = 0,
+    col_dn: u64 = 0,
     nb_gu: u64 = 0,
     nb_dn: u64 = 0,
     ida: i32 = 0,
@@ -29,6 +31,7 @@ pub const LayerArgs = extern struct {
     max_d_ff: i32 = 0,
     gate_cap: f32 = 4.0,
     up_cap: f32 = 25.0,
+    has_col: i32 = 0,
 };
 
 pub const Scratch = struct {
@@ -43,6 +46,7 @@ pub const Scratch = struct {
 pub const Kernels = struct {
     mod: ?cuda.Module = null,
     rot_bf16: cuda.Function = undefined,
+    rot_bf16_col: cuda.Function = undefined,
     rot_act: cuda.Function = undefined,
     gu_ks1: cuda.Function = undefined,
     gu_ks2: cuda.Function = undefined,
@@ -58,6 +62,7 @@ pub const Kernels = struct {
         return .{
             .mod = mod,
             .rot_bf16 = try mod.function("tf_ink2_tq_rot_bf16_q8"),
+            .rot_bf16_col = try mod.function("tf_ink2_tq_rot_bf16_col_q8"),
             .rot_act = try mod.function("tf_ink2_tq_rot_act_q8"),
             .gu_ks1 = try mod.function("tf_ink2_tq_gu_decode_ks1"),
             .gu_ks2 = try mod.function("tf_ink2_tq_gu_decode_ks2"),
@@ -90,7 +95,17 @@ pub const Kernels = struct {
         const max_d: usize = @intCast(layer.max_d_ff);
 
         // 1. Rotate BF16 input -> Q8
-        {
+        if (layer.has_col != 0) {
+            var a: cuda.Args = .{};
+            a.add(xm);
+            a.add(pick);
+            a.add(layer);
+            a.add(sc.xq);
+            a.add(sc.xsc);
+            a.add(sc.xzs);
+            a.add(@as(i32, @intCast(topk)));
+            try cuda.launch.launch(k.rot_bf16_col, .{ .grid = .{ .x = @intCast(h / 64), .y = @intCast(pairs) }, .block = .{ .x = 32 } }, s, &a);
+        } else {
             var a: cuda.Args = .{};
             a.add(xm);
             a.add(layer.sign_in);
@@ -158,7 +173,17 @@ pub const Kernels = struct {
         const max_d: usize = @intCast(layer.max_d_ff);
 
         // 1. Rotate BF16 input -> Q8
-        {
+        if (layer.has_col != 0) {
+            var a: cuda.Args = .{};
+            a.add(xm);
+            a.add(pick);
+            a.add(layer);
+            a.add(sc.xq);
+            a.add(sc.xsc);
+            a.add(sc.xzs);
+            a.add(@as(i32, @intCast(topk)));
+            try cuda.launch.launch(k.rot_bf16_col, .{ .grid = .{ .x = @intCast(h / 64), .y = @intCast(pairs) }, .block = .{ .x = 32 } }, s, &a);
+        } else {
             var a: cuda.Args = .{};
             a.add(xm);
             a.add(layer.sign_in);

@@ -11,9 +11,10 @@ const snap = @import("mini_snap.zig");
 const dspark = @import("mini_dspark.zig");
 const dflash = @import("mini_dflash.zig");
 const mini_vision = @import("mini_vision.zig");
+const small_gguf = @import("small_gguf.zig");
 
 pub const model_type = "inkling2_loop";
-pub const formats: []const []const u8 = &.{"modelopt-nvfp4"};
+pub const formats: []const []const u8 = &.{ "modelopt-nvfp4", "gguf-tq" };
 pub const default_context: i64 = 32768;
 pub const default_image_tokens: u32 = mini_vision.default_image_tokens;
 pub const max_segments: u32 = 1;
@@ -77,6 +78,9 @@ fn refuse(kernels: ?[]const u8, o: Options) !void {
 
 /// The checkpoint, the kernels and every stream's caches.
 pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, kernels: ?[]const u8, o: Options) !Loaded {
+    if (small_gguf.hasGguf(io, dir)) {
+        return openWith(small_gguf.load, "Inkling 2 Loop TQ", gpa, io, ctx, dir, kernels, o);
+    }
     return openWith(wts.load, "Inkling 2 Mini", gpa, io, ctx, dir, kernels, o);
 }
 
