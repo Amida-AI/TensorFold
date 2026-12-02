@@ -7,7 +7,6 @@ const kernels = @import("kernels.zig");
 const grouped = @import("grouped.zig");
 const driver = @import("driver.zig");
 const ggml = @import("ggml.zig");
-const prompt_layout = @import("experts_prompt_layout.zig");
 const mx = @import("experts_mx.zig");
 
 const Driver = driver.Driver;
@@ -353,10 +352,70 @@ pub const Nvfp4Experts = struct {
     fns: [7]Function, // by Epi, then relu^2 up, then experts_waves.zig's
     resident: [7]usize, // blocks the grid may hold: per SM times SMs
     prompt_fns: [3]Function, // relu^2 up, SwiGLU gate-up, bf16 sums down
-    pair_fns: [2]Function, // paired prompt SwiGLU gate-up and bf16 down, 128 pairs an item
+    quant_x_fn: Function = undefined, // tf_nvfp4_quant_x
+    prompt_down_tc_q: Function = undefined, // tf_nvfp4_prompt_down_tc_q
+    v2_up: [2]Function = undefined, // tf_nvfp4_prompt_softcap_tc_qq_v2, _v2_h (promptMoeV2)
+    v2_down: [2]Function = undefined, // tf_nvfp4_prompt_down_tc_q_v2, _v2_r8
+    v3_up: Function = undefined, // tf_nvfp4_prompt_softcap_tc_qq_v3_h (promptMoeV3, 128-pair items)
+    v3_down: Function = undefined, // tf_nvfp4_prompt_down_tc_q_v3_r8
     fact_fns: [2]Function, // the decode form's sums on prompt tiles: SwiGLU gate-up, fp32 down
     softcap: mx.Softcap = .{}, // Inkling's soft-capped SwiGLU gate-up, decode and prompt (experts_mx.zig)
     warps: usize = 4,
+    split: ?Split = null, // loadSplit: soft-capped gate-up and fp32 down decode units two warps each (same bits)
+
+    /// tf_nvfp4_softcap_half and tf_nvfp4_down_half: 16 columns a warp, so a decode row's few units fill the GPU.
+    pub const Split = struct { fns: [2]Function, resident: [2]usize };
+
+    fn splitDown() bool {
+        const v = std.c.getenv("TF_NVFP4_SPLIT_DOWN") orelse return false;
+        return v[0] == '1';
+    }
+
+    pub fn loadSplit(e: *Nvfp4Experts, sms: usize) !void {
+        var sp: Split = undefined;
+        const names: [2][:0]const u8 = if (mx.expertNativeUnpack())
+            .{ "tf_nvfp4_softcap_half_nat", "tf_nvfp4_down_half_nat" }
+        else
+            .{ "tf_nvfp4_softcap_half", "tf_nvfp4_down_half" };
+        for (names, &sp.fns, &sp.resident) |name, *f, *r| {
+            f.* = try e.mod.function(name);
+            r.* = @max(1, try f.occupancy(128, 0)) * sms;
+        }
+        e.split = sp;
+    }
+
+    /// The split entries while every half unit fits their resident warps (soft-capped gate-up, fp32 down), else null.
+    fn runSplit(e: *const Nvfp4Experts, s: Stream, epi: Epi, in: Rows, l: Layer, p: Plan, out: u64, items: usize, skip: i32) !?void {
+        const sp = e.split orelse return null;
+        const gate = epi == .up;
+        if (!(gate and l.caps[0] != 0) and epi != .down_f32) return null;
+        // GB10, one decode row: gate-up 121 -> 113 us a call; down 60.8 -> 61.4 (TF_NVFP4_SPLIT_DOWN=1 still takes it)
+        if (!gate and !splitDown()) return null;
+        const nb = (if (gate) l.width else l.dims) / cols;
+        const fi: usize = if (gate) 0 else 1;
+        const units = 2 * items * nb;
+        if (units > sp.resident[fi] * 4) return null;
+        var a = if (gate)
+            mx.argsOf(in, true, l.up, l.up_scale, l.dims / 32, nb, p, out, l.width, mx.kernelCaps(l), skip)
+        else blk: {
+            var b: launch_.Args = .{};
+            b.add(in.x);
+            b.add(@as(i32, @intCast(in.stride)));
+            b.add(@as(i32, 0));
+            b.add(l.down);
+            b.add(l.down_scale);
+            b.add(@as(i32, @intCast(l.width / 32)));
+            b.add(@as(i32, @intCast(nb)));
+            for ([_]u64{ p.items, p.counts, p.members, out }) |v| b.add(v);
+            b.add(@as(i32, @intCast(l.dims)));
+            b.add(@as(f32, 0.0));
+            b.add(skip);
+            break :blk b;
+        };
+        const grid = (units + 3) / 4;
+        if (grid < 1) return;
+        try launch_.launch(sp.fns[fi], .{ .grid = .{ .x = @intCast(grid), .y = 1, .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
+    }
 
     pub const cols = 32; // output columns a block
     pub const words = 144; // int32 a (32 columns, 32 inputs) block: 128 code words, then 16 of e4m3 scales
@@ -368,7 +427,6 @@ pub const Nvfp4Experts = struct {
         pub const up_relu2 = "_ZN16tf_nvfp4_experts19nvfp4_expert_kernelILi1ELi1ELi4EEEvPK13__nv_bfloat16iiPK5uint4PKfiiPKiSA_SA_Pvifi";
         pub const prompt = [3][:0]const u8{ "tf_nvfp4_prompt_relu2", "tf_nvfp4_prompt_swiglu", "tf_nvfp4_prompt_down" };
         pub const fact = [2][:0]const u8{ "tf_nvfp4_fact_swiglu", "tf_nvfp4_fact_down_f32" };
-        pub const pair_prompt = [2][:0]const u8{ "tf_nvfp4_pair_prompt_swiglu", "tf_nvfp4_pair_prompt_down" };
     };
 
     /// The fact entries' warps a CTA (32-column blocks): SwiGLU gate-up, fp32 down; their parts, 2 and 1.
@@ -376,10 +434,12 @@ pub const Nvfp4Experts = struct {
 
     /// The prompt entries' warps (32-column blocks) a CTA: relu^2 up, SwiGLU gate-up, down (GB10's fastest tiles).
     pub const prompt_wn = [3]usize{ 8, 4, 8 };
-    pub const pair_prompt_wn = [2]usize{ 4, 8 };
 
+    /// Prompt4<M, 4, 1, WN>'s dynamic shared bytes: stages of 64 rows' 64 inputs, then WN x 2 blocks of `parts`.
     pub fn promptSmem(parts: usize, wn: usize) u32 {
-        return prompt_layout.promptSmem(parts, wn);
+        const stage: u32 = @intCast((64 * 8 + wn * 2 * parts * 36) * 16);
+        const stages: u32 = if (stage * 4 <= 49152) 4 else if (stage * 3 <= 49152) 3 else 2;
+        return stages * stage;
     }
 
     pub fn decodeWarps(value: ?[]const u8) !usize {
@@ -400,7 +460,7 @@ pub const Nvfp4Experts = struct {
         if (!kernels.available) return error.BuiltWithoutKernels;
         var mod = try Module.load(d, kernels.nvfp4_experts);
         errdefer mod.unload();
-        var e: Nvfp4Experts = .{ .mod = mod, .fns = undefined, .resident = undefined, .prompt_fns = undefined, .pair_fns = undefined, .fact_fns = undefined, .warps = warps };
+        var e: Nvfp4Experts = .{ .mod = mod, .fns = undefined, .resident = undefined, .prompt_fns = undefined, .fact_fns = undefined, .warps = warps };
         for ([_][:0]const u8{ symbols.gate_up, symbols.down_f32, symbols.down_bf16, symbols.up_relu2 } ++ @import("experts_waves.zig").symbols, 0..) |name, i| {
             var narrow: [256]u8 = undefined;
             const selected = if (warps == 1) blk: {
@@ -409,21 +469,30 @@ pub const Nvfp4Experts = struct {
                 narrow[marker + 3] = '1';
                 narrow[name.len] = 0;
                 break :blk narrow[0..name.len :0];
-            } else name;
+            } else if (i == 1 and mx.expertNativeUnpack()) "tf_nvfp4_down_f32_nat" else name;
             e.fns[i] = try mod.function(selected);
             e.resident[i] = @max(1, try e.fns[i].occupancy(@intCast(warps * 32), 0)) * sms;
         }
         for (symbols.prompt, &e.prompt_fns, [3]usize{ 1, 2, 1 }, prompt_wn) |name, *f, parts, wn| {
             f.* = try mod.function(name);
-            try f.allowDynamicShared(prompt_layout.promptSmem(parts, wn));
+            try f.allowDynamicShared(promptSmem(parts, wn));
         }
-        for (symbols.pair_prompt, &e.pair_fns, [2]usize{ 2, 1 }, pair_prompt_wn) |name, *f, parts, wn| {
-            f.* = try mod.function(name);
-            try f.allowDynamicShared(prompt_layout.pairPromptSmem(parts, wn));
+        e.quant_x_fn = try mod.function("tf_nvfp4_quant_x");
+        e.prompt_down_tc_q = try mod.function("tf_nvfp4_prompt_down_tc_q");
+        try e.prompt_down_tc_q.allowDynamicShared(promptQSmem(1, prompt_wn[2]));
+        for (v2_forms, v2_up_names, v2_down_names, &e.v2_up, &e.v2_down) |md, un, dn, *u, *dw| {
+            u.* = try mod.function(un);
+            try u.allowDynamicShared(promptQSmemRows(2, mx.Softcap.prompt_wn, 64));
+            dw.* = try mod.function(dn);
+            try dw.allowDynamicShared(promptQSmemRows(1, md.down_wn, md.tile));
         }
+        e.v3_up = try mod.function("tf_nvfp4_prompt_softcap_tc_qq_v3_h");
+        try e.v3_up.allowDynamicShared(promptQSmemRows(2, mx.Softcap.prompt_wn, 64));
+        e.v3_down = try mod.function("tf_nvfp4_prompt_down_tc_q_v3_r8");
+        try e.v3_down.allowDynamicShared(promptQSmemRows(1, v2_forms[1].down_wn, v2_forms[1].tile));
         for (symbols.fact, &e.fact_fns, [2]usize{ 2, 1 }, fact_wn) |name, *f, parts, wn| {
             f.* = try mod.function(name);
-            try f.allowDynamicShared(prompt_layout.promptSmem(parts, wn));
+            try f.allowDynamicShared(promptSmem(parts, wn));
         }
         e.softcap = try mx.Softcap.resolve(mod, sms);
         return e;
@@ -435,6 +504,7 @@ pub const Nvfp4Experts = struct {
 
     /// One call of nvfp4/experts.py's _run on a plan of at most `items` items.
     pub fn run(e: *const Nvfp4Experts, s: Stream, epi: Epi, in: Rows, l: Layer, p: Plan, out: u64, items: usize, skip: i32) !void {
+        if (try e.runSplit(s, epi, in, l, p, out, items, skip)) |_| return;
         if (epi == .up and l.caps[0] != 0) return e.softcap.run(s, false, in, l, p, out, items, skip);
         const gate = epi == .up;
         const kg = (if (gate) l.dims else l.width) / 32;
@@ -455,6 +525,133 @@ pub const Nvfp4Experts = struct {
         a.add(if (gate) l.limit else @as(f32, 0.0));
         a.add(skip);
         try launch_.launch(e.fns[ei], .{ .grid = .{ .x = @intCast(grid), .y = 1, .z = 1 }, .block = .{ .x = @intCast(e.warps * 32), .y = 1, .z = 1 } }, s, &a);
+    }
+
+    pub fn promptQSmem(parts: usize, wn: usize) u32 {
+        return promptQSmemRows(parts, wn, 64);
+    }
+
+    /// Prompt4Q<M, RT, WM, WN>'s dynamic shared bytes for `bm` = 16 RT WM rows a CTA.
+    pub fn promptQSmemRows(parts: usize, wn: usize, bm: usize) u32 {
+        const su = bm * 2 + bm / 4 + wn * 2 * parts * 36;
+        const stages: usize = if (su * 16 * 4 <= 49152) 4 else if (su * 16 * 3 <= 49152) 3 else 2;
+        return @intCast(stages * su * 16);
+    }
+
+    pub fn quantX(e: *const Nvfp4Experts, s: Stream, x: u64, stride: usize, rows: usize, kcols: usize, codes: u64, scales: u64) !void {
+        const blocks = rows * (kcols / 16);
+        const grid = (blocks + 255) / 256;
+        if (grid < 1) return;
+        var a: launch_.Args = .{};
+        a.add(x);
+        a.add(@as(i32, @intCast(stride)));
+        a.add(@as(i32, @intCast(rows)));
+        a.add(@as(i32, @intCast(kcols)));
+        a.add(codes);
+        a.add(scales);
+        try launch_.launch(e.quant_x_fn, .{ .grid = .{ .x = @intCast(grid), .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &a);
+    }
+
+    pub fn runPromptTc(e: *const Nvfp4Experts, s: Stream, epi: Epi, xc: u64, xsc: u64, x_stride: usize, slots: usize, l: Layer, p: Plan, out: u64, items: usize, skip: i32) !void {
+        if (epi == .up and l.caps[0] != 0) return e.softcap.runTcQ(s, xc, xsc, x_stride, slots, l, p, out, items, skip);
+        if (epi != .down_bf16) return error.EpilogueNotBuilt;
+        const nb = l.dims / cols;
+        if (items < 1) return;
+        var a: launch_.Args = .{};
+        a.add(xc);
+        a.add(xsc);
+        a.add(@as(i32, @intCast(x_stride)));
+        a.add(@as(i32, 0));
+        a.add(l.down);
+        a.add(l.down_scale);
+        a.add(@as(i32, @intCast(l.width / 32)));
+        a.add(@as(i32, @intCast(nb)));
+        for ([_]u64{ p.items, p.counts, p.members, out }) |v| a.add(v);
+        a.add(@as(i32, @intCast(l.dims)));
+        a.add(@as(f32, 0.0));
+        a.add(skip);
+        const wn = prompt_wn[2];
+        const cfg: launch_.Config = .{ .grid = .{ .x = @intCast(items * ((nb + wn - 1) / wn)), .y = 1, .z = 1 }, .block = .{ .x = @intCast(wn * 32), .y = 1, .z = 1 }, .shared = promptQSmem(1, wn) };
+        try launch_.launch(e.prompt_down_tc_q, cfg, s, &a);
+    }
+
+    /// A promptMoeV2 form: the plan's tile (pairs an item), the down's column warps, the entries' index.
+    pub const V2 = struct { tile: usize, down_wn: usize, fi: usize };
+    const v2_up_names = [2][:0]const u8{ "tf_nvfp4_prompt_softcap_tc_qq_v2", "tf_nvfp4_prompt_softcap_tc_qq_v2_h" };
+    const v2_down_names = [2][:0]const u8{ "tf_nvfp4_prompt_down_tc_q_v2", "tf_nvfp4_prompt_down_tc_q_v2_r8" };
+    /// 64-pair items (the 64-row tiles); 128-pair items (the gate-up in two halves, the down 8 row tiles a warp).
+    const v2_forms = [2]V2{ .{ .tile = 64, .down_wn = 8, .fi = 0 }, .{ .tile = 128, .down_wn = 4, .fi = 1 } };
+
+    /// TF_INKLING2_PROMPT_MOE_V2 (default on; =0 restores 6363d3352's 64-row tiles at slot rows): the soft-capped
+    /// NVFP4 prompt experts' quantized activations at their plan rank (each item's rows contiguous for the down), on
+    /// 128-pair items (TF_INKLING2_PROMPT_MOE_V2_MODE=1: 64-pair items). Bit for bit the same outputs.
+    /// GB10 kprof, 8k + 128k prompts: gate-up 4778 -> 4733 ms, down 2400 -> 2135 ms (64-pair items: 4731, 2182).
+    pub fn promptMoeV2() ?V2 {
+        const S = struct {
+            var v: ?u8 = null;
+        };
+        if (S.v == null) {
+            const on = if (std.c.getenv("TF_INKLING2_PROMPT_MOE_V2")) |e| e[0] != '0' else true;
+            const small = if (std.c.getenv("TF_INKLING2_PROMPT_MOE_V2_MODE")) |e| e[0] == '1' else false;
+            S.v = if (!on) 0 else if (small) 1 else 2;
+        }
+        return if (S.v.? == 0) null else v2_forms[S.v.? - 1];
+    }
+
+    /// TF_INKLING2_PROMPT_MOE_V3 (default on; =0 restores the V2 kernels): the 128-pair form's gate-up and down as
+    /// nvfp4_moe_v3.cuh's tiles (input scales by cp.async, one pipeline over an item's two halves, byte-permuted B
+    /// fragments, the soft cap's divisions without their range branch), the same codes, scales and sums bit for bit.
+    /// GB10 kprof, 8k + 128k prompts: gate-up 4305 -> 3453 ms, down 1965 -> 1527 ms; pre8k 5868 -> 6229 tok/s.
+    pub fn promptMoeV3() bool {
+        const S = struct {
+            var v: ?bool = null;
+        };
+        if (S.v == null) S.v = if (std.c.getenv("TF_INKLING2_PROMPT_MOE_V3")) |e| e[0] != '0' else true;
+        return S.v.?;
+    }
+
+    /// The fused soft-capped gate-up to rank-ordered NVFP4 activations, then the down from them (a promptMoeV2 form;
+    /// the plan's items hold at most md.tile pairs).
+    pub fn runPromptV2(e: *const Nvfp4Experts, s: Stream, md: V2, xc: u64, xsc: u64, x_stride: usize, slots: usize, act_stride: usize, l: Layer, p: Plan, act_codes: u64, act_scales: u64, out: u64, items: usize) !void {
+        if (items < 1) return;
+        {
+            const wn = mx.Softcap.prompt_wn;
+            const nb = l.width / cols;
+            const caps = mx.kernelCaps(l);
+            var a: launch_.Args = .{};
+            a.add(xc);
+            a.add(xsc);
+            a.add(@as(i32, @intCast(x_stride)));
+            a.add(@as(i32, @intCast(slots)));
+            a.add(l.up);
+            a.add(l.up_scale);
+            a.add(@as(i32, @intCast(l.dims / 32)));
+            a.add(@as(i32, @intCast(nb)));
+            for ([_]u64{ p.items, p.counts, p.members, act_codes, act_scales }) |v| a.add(v);
+            a.add(@as(i32, @intCast(l.width)));
+            a.add(caps[0]);
+            a.add(caps[1]);
+            a.add(@as(i32, -1));
+            const cfg: launch_.Config = .{ .grid = .{ .x = @intCast(items * ((nb + wn - 1) / wn)), .y = 1, .z = 1 }, .block = .{ .x = @intCast(wn * 32), .y = 1, .z = 1 }, .shared = promptQSmemRows(2, wn, 64) };
+            try launch_.launch(if (md.fi == 1 and promptMoeV3()) e.v3_up else e.v2_up[md.fi], cfg, s, &a);
+        }
+        const wn = md.down_wn;
+        const nb = l.dims / cols;
+        var a: launch_.Args = .{};
+        a.add(act_codes);
+        a.add(act_scales);
+        a.add(@as(i32, @intCast(act_stride)));
+        a.add(@as(i32, 0));
+        a.add(l.down);
+        a.add(l.down_scale);
+        a.add(@as(i32, @intCast(l.width / 32)));
+        a.add(@as(i32, @intCast(nb)));
+        for ([_]u64{ p.items, p.counts, p.members, out }) |v| a.add(v);
+        a.add(@as(i32, @intCast(l.dims)));
+        a.add(@as(f32, 0.0));
+        a.add(@as(i32, -1));
+        const cfg: launch_.Config = .{ .grid = .{ .x = @intCast(items * ((nb + wn - 1) / wn)), .y = 1, .z = 1 }, .block = .{ .x = @intCast(wn * 32), .y = 1, .z = 1 }, .shared = promptQSmemRows(1, wn, md.tile) };
+        try launch_.launch(if (md.fi == 1 and promptMoeV3()) e.v3_down else e.v2_down[md.fi], cfg, s, &a);
     }
 
     /// Prompt rows on a plan of at most `items` items of 64 pairs: up (relu^2 or SwiGLU by the layer), bf16 sums down.
@@ -478,7 +675,7 @@ pub const Nvfp4Experts = struct {
         a.add(if (gate) l.limit else @as(f32, 0.0));
         a.add(skip);
         const fi: usize = if (!gate) 2 else if (l.relu2) 0 else 1;
-        const cfg: launch_.Config = .{ .grid = .{ .x = @intCast(items * ((nb + prompt_wn[fi] - 1) / prompt_wn[fi])), .y = 1, .z = 1 }, .block = .{ .x = @intCast(prompt_wn[fi] * 32), .y = 1, .z = 1 }, .shared = prompt_layout.promptSmem(parts, prompt_wn[fi]) };
+        const cfg: launch_.Config = .{ .grid = .{ .x = @intCast(items * ((nb + prompt_wn[fi] - 1) / prompt_wn[fi])), .y = 1, .z = 1 }, .block = .{ .x = @intCast(prompt_wn[fi] * 32), .y = 1, .z = 1 }, .shared = promptSmem(parts, prompt_wn[fi]) };
         try launch_.launch(e.prompt_fns[fi], cfg, s, &a);
     }
 

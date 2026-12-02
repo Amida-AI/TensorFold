@@ -8,7 +8,7 @@
 #ifdef TF_QMMF_STRIDED
     static_assert(BN == 64 || BN == 32, "a block reads one 64-column tile of words and scales, or its half");
 #else
-    static_assert(BN == 64 || BN == 32 || (MODE == BF16 && BN == 128), "packed column tiles");
+    static_assert(BN == 64 || BN == 32 || ((MODE == BF16 || MODE == FP8) && BN == 128), "packed column tiles");
 #endif
     extern __shared__ __align__(128) unsigned char buf[];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -217,8 +217,23 @@
                     b1 = v.y;
                 } else {
                     const uint32_t word = comp(wq[j], kt);
+#if TF_FP_NATIVE
+#ifdef TF_QMMF_FP8_NATIVE_ALL
+                    constexpr bool nat8 = MODE == FP8;  // e4m3x2 equals fp8pair on every SATFINITE code (no 0x7F, 0xFF)
+#else
+                    constexpr bool nat8 = MODE == FP8 && BN == 128;
+#endif
+                    if constexpr (nat8) {
+                        b0 = tf_common::e4m3x2(word);
+                        b1 = tf_common::e4m3x2(word >> 16);
+                    } else {
+                        b0 = fp8pair(word & 0xFFFFu);
+                        b1 = fp8pair(word >> 16);
+                    }
+#else
                     b0 = fp8pair(word & 0xFFFFu);
                     b1 = fp8pair(word >> 16);
+#endif
                 }
 #pragma unroll
                 for (int i = 0; i < T::MT; ++i) {

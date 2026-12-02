@@ -45,7 +45,7 @@ struct Tile {
     static constexpr int S = MODE == FP4 || MODE == FP8G ? BN * 4 : MODE == MXFP8 ? BN * 2 : 0;
     static constexpr int STAGE = (X + W + S + 127) / 128 * 128;
     static constexpr int PARTIALS = MT * NT * 4 * THREADS * 4;
-    static constexpr int BARRIERS = MODE == BF16 && BN > 64 ? 128 : 0;
+    static constexpr int BARRIERS = (MODE == BF16 || MODE == FP8) && BN > 64 ? 128 : 0;
     static constexpr int SMEM = (STAGES * STAGE > PARTIALS ? STAGES * STAGE : PARTIALS) + BARRIERS;
 };
 
@@ -70,6 +70,31 @@ __global__ void __launch_bounds__(WM * WN * 32) qmmf_kernel(
 #include "qmmf_body.cuh"
 #undef TF_QMMF_WFIRST
 }
+
+// Three inputs a launch (Inkling 2's separate q, k and v sources on one packed weight): column tiles from n1 read the
+// rows xstep further on, from n2 twice that. Each tile's sums are qmmf_kernel's over the same weight bytes.
+template <int MODE, int BM, int BN, int WM, int WN, int STAGES, bool F32, bool CLUSTER, bool FUSE = false>
+__global__ void __launch_bounds__(WM * WN * 32) qmmf_kernel3(
+        const __nv_bfloat16* __restrict__ x0, const unsigned char* __restrict__ w, const uint8_t* __restrict__ bs,
+        float scale, void* __restrict__ out, float* __restrict__ part, int M, int N, int K, int SK, int npad, int ldx,
+        int group, int n1, int n2, long long xstep) {
+    qmm_frag::grid_launch();
+    const int nt0 = tile_of(blockIdx.x, M, N, BM, BN, group).y;
+    const __nv_bfloat16* __restrict__ x = x0 + (nt0 >= n2 ? 2 * xstep : nt0 >= n1 ? xstep : 0);
+#define TF_QMMF_WFIRST
+#include "qmmf_body.cuh"
+#undef TF_QMMF_WFIRST
+}
+
+#define TF_QMMF3(MODE, BM, CL) \
+    template __global__ void qmmf_kernel3<MODE, BM, 64, 1, 4, 4, false, CL, false>( \
+        const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, \
+        void* __restrict__, float* __restrict__, int, int, int, int, int, int, int, int, int, long long);
+TF_QMMF3(FP8, 16, false) TF_QMMF3(FP8, 16, true) TF_QMMF3(FP8, 32, false) TF_QMMF3(FP8, 32, true)
+TF_QMMF3(FP8, 64, false) TF_QMMF3(FP8, 64, true)
+TF_QMMF3(BF16, 16, false) TF_QMMF3(BF16, 16, true) TF_QMMF3(BF16, 32, false) TF_QMMF3(BF16, 32, true)
+TF_QMMF3(BF16, 64, false) TF_QMMF3(BF16, 64, true)
+#undef TF_QMMF3
 
 // The shared down has one K slice; only the output address changes from the existing BF16-weight product.
 #define TF_SHARED_DOWN(NAME, BM, BN) \
@@ -203,20 +228,6 @@ template __global__ void qmmf_kernel<BF16, 32, 64, 1, 4, 4, true, true, false>(c
 template __global__ void qmmf_kernel<BF16, 64, 64, 1, 4, 4, true, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
 template __global__ void qmmf_kernel<BF16, 64, 64, 1, 4, 4, true, true, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
 template __global__ void qmmf_kernel<BF16, 64, 64, 1, 4, 4, true, false, true>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
-// The fused form at the decode row tiles: one block a 64-column tile adds its K slices in the cluster's slice order.
-#define FUSE_DECODE(MODE, BM, F32) \
-    template __global__ void qmmf_kernel<MODE, BM, 64, 1, 4, 4, F32, false, true>( \
-        const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, \
-        void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
-FUSE_DECODE(MXFP8, 16, false)
-FUSE_DECODE(MXFP8, 16, true)
-FUSE_DECODE(MXFP8, 32, false)
-FUSE_DECODE(MXFP8, 32, true)
-FUSE_DECODE(BF16, 16, false)
-FUSE_DECODE(BF16, 16, true)
-FUSE_DECODE(BF16, 32, false)
-FUSE_DECODE(BF16, 32, true)
-#undef FUSE_DECODE
 // Prompt tiles retain the same m16n8k16 chains and fused slice boundaries as the 64x64 instances.
 #define BF16_PROMPT(F32, FUSE) \
     template __global__ void qmmf_kernel<BF16, 128, 128, 2, 4, 3, F32, false, FUSE>( \
@@ -227,6 +238,16 @@ BF16_PROMPT(false, true)
 BF16_PROMPT(true, false)
 BF16_PROMPT(true, true)
 #undef BF16_PROMPT
+
+#define FP8_PROMPT(F32, FUSE) \
+    template __global__ void qmmf_kernel<FP8, 128, 128, 2, 4, 3, F32, false, FUSE>( \
+        const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, \
+        void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+FP8_PROMPT(false, false)
+FP8_PROMPT(false, true)
+FP8_PROMPT(true, false)
+FP8_PROMPT(true, true)
+#undef FP8_PROMPT
 
 // Unsplit K32 needs no inter-slice partial buffer or bulk-copy barrier storage.
 struct PromptK32Tile {

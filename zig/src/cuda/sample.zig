@@ -75,6 +75,12 @@ pub const Draws = struct {
     slices: ?[2]Function = null,
     /// tf_penalize_rows; null in a kernel set built before it, where penalties are not offered.
     penalize_fn: ?Function = null,
+    /// tf_law_rows: block verification's kept target law a row (null in a kernel set built before it: no BV).
+    law_rows_fn: ?Function = null,
+    /// tf_law_rows_at: the same over chosen rows of a round, each under its own rule (null in an older kernel set).
+    law_rows_at_fn: ?Function = null,
+    /// tf_law_full_rows_at: full-vocabulary block verification's compressed rows (null in an older kernel set).
+    law_full_at_fn: ?Function = null,
 
     /// sample.cu's SW: a slice's entries.
     pub const draw_slice = 8192;
@@ -85,7 +91,51 @@ pub const Draws = struct {
     pub const topk_slice = 4096;
 
     pub fn resolve(mod: Module) !Draws {
-        return .{ .draw_fn = try mod.function("tf_draw"), .draw_ids_fn = try mod.function("tf_draw_ids"), .logprob_rows_fn = try mod.function("tf_logprob_rows"), .topk_slices_fn = try mod.function("tf_topk_slices"), .topk_merge_fn = try mod.function("tf_topk_merge"), .draw_rows_fn = mod.function("tf_draw_rows") catch null, .draw_ids_rows_fn = mod.function("tf_draw_ids_rows") catch null, .slices = slicesOf(mod), .penalize_fn = mod.function("tf_penalize_rows") catch null };
+        return .{ .draw_fn = try mod.function("tf_draw"), .draw_ids_fn = try mod.function("tf_draw_ids"), .logprob_rows_fn = try mod.function("tf_logprob_rows"), .topk_slices_fn = try mod.function("tf_topk_slices"), .topk_merge_fn = try mod.function("tf_topk_merge"), .draw_rows_fn = mod.function("tf_draw_rows") catch null, .draw_ids_rows_fn = mod.function("tf_draw_ids_rows") catch null, .slices = slicesOf(mod), .penalize_fn = mod.function("tf_penalize_rows") catch null, .law_rows_fn = mod.function("tf_law_rows") catch null, .law_rows_at_fn = mod.function("tf_law_rows_at") catch null, .law_full_at_fn = mod.function("tf_law_full_rows_at") catch null };
+    }
+
+    /// tf_law_rows' u32 words a row (mini_bv.law_words): the kept count, the max's bits, LAW_K ids, LAW_K values.
+    pub const law_k = 64;
+    pub const law_words = 2 + 2 * law_k;
+
+    /// Rows of bf16 logits under one rule as tf_gpu_sample keeps them, law_words a row into `out`.
+    pub fn lawRows(d: *const Draws, s: Stream, logits: u64, vocab: usize, rule_ptr: u64, out: u64, rows: usize) !void {
+        const f = d.law_rows_fn orelse return error.NoLawKernel;
+        var a: launch_.Args = .{};
+        a.add(logits);
+        a.add(@as(u32, @intCast(vocab)));
+        a.add(rule_ptr);
+        a.add(out);
+        try launch_.launch(f, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 1024 } }, s, &a);
+    }
+
+    /// lawRows over `n` chosen rows: rows[i] (u32 on the device) of bf16 logits under rule[rows[i]], out row rows[i].
+    pub fn lawRowsAt(d: *const Draws, s: Stream, logits: u64, vocab: usize, rules: u64, rows: u64, out: u64, n: usize) !void {
+        if (n == 0) return;
+        const f = d.law_rows_at_fn orelse return error.NoLawKernel;
+        var a: launch_.Args = .{};
+        a.add(logits);
+        a.add(@as(u32, @intCast(vocab)));
+        a.add(rules);
+        a.add(rows);
+        a.add(out);
+        try launch_.launch(f, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = 1024 } }, s, &a);
+    }
+
+    /// tf_law_full_rows_at over `n` chosen rows: rows[i] under rule[rows[i]], the drafter's 16 candidate ids at
+    /// cand + i * 64 bytes and the fallback draw's seed at seeds + i * 8, out row rows[i] (law_words words a row).
+    pub fn lawFullAt(d: *const Draws, s: Stream, logits: u64, vocab: usize, rules: u64, rows: u64, cand: u64, seeds: u64, out: u64, n: usize) !void {
+        if (n == 0) return;
+        const f = d.law_full_at_fn orelse return error.NoLawKernel;
+        var a: launch_.Args = .{};
+        a.add(logits);
+        a.add(@as(u32, @intCast(vocab)));
+        a.add(rules);
+        a.add(rows);
+        a.add(cand);
+        a.add(seeds);
+        a.add(out);
+        try launch_.launch(f, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = 1024 } }, s, &a);
     }
 
     fn slicesOf(mod: Module) ?[2]Function {

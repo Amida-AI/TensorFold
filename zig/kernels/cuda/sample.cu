@@ -366,14 +366,11 @@ __device__ Mark nucleus(const Row& r, float m, float lo, float top_p, float near
     return keep > 0u ? last : extend(r, m, norm, lo, top_p, cum, last, top, s);
 }
 
-// tf_gpu_sample's cuts and race over the sorted candidates in s.ck / s.ci (z: the row's mass, used with top_k off).
-template <bool MAP>
-__device__ void pick(const Rule& rl, float m, float z, unsigned n_cand, unsigned position, const long long* IDS, unsigned* TOK,
-                     float* PROB, Shared& s) {
-    const unsigned t = threadIdx.x, lane = t & 31u, sg = t >> 5;
+// pick()'s kept candidates (thread 0): s.st[0] the count kept of the sorted s.ck / s.ci, s.fsh2[0] the top_k norm.
+__device__ __forceinline__ void kept(const Rule& rl, float m, float z, unsigned n_cand, Shared& s) {
     const unsigned kc = rl.top_k;
     const unsigned cap = (kc == 0u || kc > C) ? C : kc;
-    if (t == 0) {
+    {
         const unsigned n = min(n_cand, cap);
         float norm = z;
         if (kc != 0u) {
@@ -400,6 +397,14 @@ __device__ void pick(const Rule& rl, float m, float z, unsigned n_cand, unsigned
         s.st[0] = keep;
         s.fsh2[0] = norm;
     }
+}
+
+// tf_gpu_sample's cuts and race over the sorted candidates in s.ck / s.ci (z: the row's mass, used with top_k off).
+template <bool MAP>
+__device__ void pick(const Rule& rl, float m, float z, unsigned n_cand, unsigned position, const long long* IDS, unsigned* TOK,
+                     float* PROB, Shared& s) {
+    const unsigned t = threadIdx.x, lane = t & 31u, sg = t >> 5;
+    if (t == 0) kept(rl, m, z, n_cand, s);
     __syncthreads();
     const unsigned keep = s.st[0];
     const float norm = s.fsh2[0];
@@ -543,6 +548,140 @@ extern "C" __global__ void __launch_bounds__(1024) tf_draw(const __nv_bfloat16* 
 }
 
 #include "sample_rows.cuh"
+
+// Block verification's target law (mini_bv.zig): row r of bf16 logits [rows, V] under RULE (top_k 1..LAW_K) as
+// tf_gpu_sample keeps it: OUT + r * (2 + 2 * LAW_K) gets the kept count, the row max's bits, the kept ids, then their
+// scaled logits (the race's values, in its order). A rule past LAW_K (or top_k off) writes count 0.
+constexpr unsigned LAW_K = 64;
+namespace tf_sample {
+// Row L of bf16 logits under RL (top_k 1..LAW_K) as tf_gpu_sample keeps it, into O (tf_law_rows' words).
+__device__ void law_row(const __nv_bfloat16* L, unsigned V, const Rule& rl, unsigned* o, Shared& s) {
+    const unsigned t = threadIdx.x;
+    if (rl.top_k == 0u || rl.top_k > LAW_K) {
+        if (t == 0) o[0] = 0u;
+        return;
+    }
+    const Row r{L, V, rl.inv_t, t, t & 31u, t >> 5};
+    const float m = row_max(r, s);
+    float z = 0.0f;
+    const unsigned n_cand = first_block(r, m, rl.top_p, rl.near, rl.top_k, z, s);
+    if (t == 0) {
+        kept(rl, m, z, n_cand, s);
+        o[0] = min(s.st[0], LAW_K);
+        o[1] = __float_as_uint(m);
+    }
+    __syncthreads();
+    const unsigned keep = min(s.st[0], LAW_K);
+    if (t < keep) {
+        o[2u + t] = s.ci[t];
+        o[2u + LAW_K + t] = __float_as_uint(val(s.ck[t]));
+    }
+}
+}  // namespace tf_sample
+
+extern "C" __global__ void __launch_bounds__(1024) tf_law_rows(const __nv_bfloat16* L, unsigned V, const tf_sample::Rule* rule,
+                                                               unsigned* OUT) {
+    __shared__ tf_sample::Shared s;
+    const unsigned row = blockIdx.x;
+    const tf_sample::Rule rl = rule[0];
+    tf_sample::law_row(L + static_cast<size_t>(row) * V, V, rl, OUT + static_cast<size_t>(row) * (2u + 2u * LAW_K), s);
+}
+
+// The same over a round's chosen rows: block b takes row ROWS[b] under rule[ROWS[b]] (TF_INKLING2_SAMPLED_TAIL_V2).
+extern "C" __global__ void __launch_bounds__(1024) tf_law_rows_at(const __nv_bfloat16* L, unsigned V, const tf_sample::Rule* rule,
+                                                                  const unsigned* ROWS, unsigned* OUT) {
+    __shared__ tf_sample::Shared s;
+    const unsigned row = ROWS[blockIdx.x];
+    const tf_sample::Rule rl = rule[row];
+    tf_sample::law_row(L + static_cast<size_t>(row) * V, V, rl, OUT + static_cast<size_t>(row) * (2u + 2u * LAW_K), s);
+}
+
+// Full-vocabulary block verification (mini_bv.zig, TF_INKLING2_DFLASH2_BV_FULL) for rules tf_sample_full races over
+// the whole row (top_k off, top_p 1): block b takes row ROWS[b] under rule[ROWS[b]] with the drafter's FULL_CAND
+// candidate ids CAND + b * FULL_CAND (0xFFFFFFFF: none) and writes at OUT + ROWS[b] * (2 + 2 * LAW_K): word 0
+// FULL_FLAG | FULL_CAND, word 1 the row max's bits, words 2.. the candidates' ids, then their scaled logits (-inf
+// where the race never keeps them: below max(m + ln(min_p), m - NEVER), or no candidate), then the mass off the
+// candidates sum exp(v - m) over the race's other tokens, then one of them drawn from that mass alone (Gumbel-max
+// under SEEDS[b], 0xFFFFFFFF if there is none). The draw's noise is the verify's (mini_bv.fallbackSeed), never a
+// target draw key.
+constexpr unsigned FULL_CAND = 16;
+constexpr unsigned FULL_FLAG = 0x80000000u;
+extern "C" __global__ void __launch_bounds__(1024) tf_law_full_rows_at(const __nv_bfloat16* L, unsigned V, const tf_sample::Rule* rule,
+                                                                       const unsigned* ROWS, const unsigned* CAND,
+                                                                       const unsigned long long* SEEDS, unsigned* OUT) {
+    using namespace tf_sample;
+    __shared__ Shared s;
+    __shared__ unsigned cand[FULL_CAND];
+    const unsigned row = ROWS[blockIdx.x];
+    const Rule rl = rule[row];
+    const unsigned long long seed = SEEDS[blockIdx.x];
+    const unsigned t = threadIdx.x;
+    if (t < FULL_CAND) cand[t] = CAND[static_cast<size_t>(blockIdx.x) * FULL_CAND + t];
+    __syncthreads();
+    const Row r{L + static_cast<size_t>(row) * V, V, rl.inv_t, t, t & 31u, t >> 5};
+    const float m = row_max(r, s);
+    const float lo = fmaxf(m + rl.min_log, m - NEVER);
+    float z = 0.0f;
+    float bs = -INFINITY;
+    unsigned bk = 0u, bi = 0xFFFFFFFFu;
+    for (unsigned i = t; i < V; i += TG) {
+        const float v = r.v(i);
+        if (!(v >= lo)) continue;
+        bool in = false;
+#pragma unroll
+        for (unsigned c = 0; c < FULL_CAND; c++) in = in || cand[c] == i;
+        if (in) continue;
+        z += expf(v - m);
+        const unsigned k = key(v);
+        const float score = v - logf(-logf(race_uniform(seed, 0u, i)));
+        if (beats(score, k, i, bs, bk, bi)) {
+            bs = score;
+            bk = k;
+            bi = i;
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float os = __shfl_xor_sync(FULL, bs, off);
+        const unsigned ok = __shfl_xor_sync(FULL, bk, off), oi = __shfl_xor_sync(FULL, bi, off);
+        if (beats(os, ok, oi, bs, bk, bi)) {
+            bs = os;
+            bk = ok;
+            bi = oi;
+        }
+    }
+    const float zt = group_sum(z, r, s);
+    if (r.lane == 0) {
+        s.fsh[r.sg] = bs;
+        s.ush[r.sg] = bk;
+        s.ush2[r.sg] = bi;
+    }
+    __syncthreads();
+    unsigned* o = OUT + static_cast<size_t>(row) * (2u + 2u * LAW_K);
+    if (t == 0) {
+        for (unsigned g = 0; g < NSG; g++) {
+            if (beats(s.fsh[g], s.ush[g], s.ush2[g], bs, bk, bi)) {
+                bs = s.fsh[g];
+                bk = s.ush[g];
+                bi = s.ush2[g];
+            }
+        }
+        o[0] = FULL_FLAG | FULL_CAND;
+        o[1] = __float_as_uint(m);
+        o[2u + 2u * FULL_CAND] = __float_as_uint(bi < V ? zt : 0.0f);
+        o[3u + 2u * FULL_CAND] = bi < V ? bi : 0xFFFFFFFFu;
+    }
+    if (t < FULL_CAND) {
+        const unsigned id = cand[t];
+        float v = -INFINITY;
+        if (id < V) {
+            const float x = r.v(id);
+            if (x >= lo) v = x;
+        }
+        o[2u + t] = id;
+        o[2u + FULL_CAND + t] = __float_as_uint(v);
+    }
+}
 
 // The same over a column subset whose token ids are IDS (int64, a draft head's vocabulary): noise and token by id.
 extern "C" __global__ void __launch_bounds__(1024) tf_draw_ids(const __nv_bfloat16* L, unsigned V, const tf_sample::Rule* rule,

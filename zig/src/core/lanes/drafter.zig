@@ -24,6 +24,9 @@ pub const Facts = struct {
     chances: bool = false, // chances() gives each held chain draft's chance: verify rows go by them (Model.granted_depth)
     confidence_floor: ?f64 = null, // with chances: every round drafts the deepest chain and verifies drafts this likely
     slack: u32 = 0, // with chances: drafts a hold offers past the stream's last grant (0: the depth rule's own)
+    fresh_holds: bool = false, // with chances: a shared round holds every drafting stream at full depth (a fixed block's
+    // chances are its own round's, so the last grant says nothing of this one) and its verify rows go by them
+    fresh_lone: bool = false, // fresh_holds for a lone stream too: a grant of none is held again the next round
     copy_first: bool = false, // a hold costs a pass of its own: none is asked for a stream with a copy ahead
     hold_costs: []const @import("hold_price.zig").HoldCost = &.{}, // that pass's ms by blocks and depth (timed at load)
 };

@@ -1,4 +1,5 @@
-//! Inkling 2 Mini on the released checkpoint: greedy tokens, chunked == one-chunk prompt, concurrent == solo.
+//! Inkling 2 Mini on the released checkpoint at one rank: greedy tokens, a prompt cut in chunks against one chunk
+//! (resumed == fresh), and four streams decoding together against each alone (concurrent == solo).
 const std = @import("std");
 const cuda = @import("cuda");
 const core = @import("core");
@@ -24,7 +25,7 @@ pub const Rig = struct {
         errdefer r.k.deinit();
         r.s = try cuda.Stream.init(gpu.d, false);
         errdefer r.s.deinit();
-        r.m = try mm.Model.init(gpu.gpa, gpu.d, r.s, &r.w, &r.k, context, slots);
+        r.m = try mm.Model.init(gpu.gpa, gpu.d, r.s, &r.w, &r.k, context, slots, false);
     }
 
     pub fn deinit(r: *Rig) void {
@@ -141,7 +142,8 @@ pub fn run(gpu: Gpu, model: []const u8, count_text: []const u8, text: []const u8
     try concurrent(&rig, ids, plain);
 }
 
-/// A state saved mid-prompt in slot 0, restored in slot 1, prefilled on: logits bit-equal to fresh; planted differs.
+/// A prompt-cache state saved mid-prompt in slot 0, restored into slot 1, the rest prefilled there: the last row's
+/// logits bit-equal to the fresh pass. Planted: a state of another prompt restored instead must differ.
 fn snapshots(rig: *Rig, ids: []const u32, first: []const f32) !void {
     const gpa = rig.gpu.gpa;
     const snap = ink.mini_snap;
@@ -231,7 +233,8 @@ fn concurrent(rig: *Rig, ids: []const u32, plain: []const u32) !void {
     check.pass("inkling2 mini concurrent == solo: 4 streams x {d} greedy tokens equal; c=4 round {d:.2} ms ({d:.1} tok/s total)", .{ steps, per, 4e3 / per });
 }
 
-/// tf-cuda-test inkling2-mini-ref DIR N TEXT: N greedy GPU tokens vs the float64 reference, teacher-forced.
+/// tf-cuda-test inkling2-mini-ref DIR N TEXT: N greedy tokens on the GPU, then the float64 reference teacher-forced
+/// over the prompt and them: each generated token against the reference's pick, every difference with its margin.
 pub fn reference(gpu: Gpu, model: []const u8, count_text: []const u8, text: []const u8) !void {
     const gpa = gpu.gpa;
     const count = try std.fmt.parseInt(usize, count_text, 10);

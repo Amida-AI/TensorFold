@@ -1,10 +1,13 @@
-//! Mini's weights on one GPU: bf16 projections for the lane matmul, NVFP4/MXFP8 core experts, the small tensors.
+//! Inkling 2 Mini's weights on one GPU: bf16 projections packed for the core lane matmul, the stored NVFP4 and MXFP8
+//! experts packed for core experts (C3), and the small tensors (norms, convs, queries, gates) as the kernels read them.
 const std = @import("std");
 const core = @import("core");
 const cuda = @import("cuda");
 const config = @import("config.zig");
 const names = @import("names.zig");
 const plan_ = @import("plan.zig");
+const bf16x = @import("mini_bf16x.zig");
+const tq = @import("tq.zig");
 
 const DeviceBuffer = cuda.DeviceBuffer;
 const Lane = cuda.qmmf.Weight;
@@ -20,7 +23,8 @@ pub fn roundCaps(w: *Weights, on: bool) void {
     for (w.layers) |*l| l.experts.round_caps = on;
 }
 
-/// One packed buffer a layer [q|gate|rel|sink|k|v], views at one shared K slice: fused rows keep the separate bits.
+/// One packed buffer a layer, rows [q | gate | rel | sink padded to 64 | k | v]: views of it, every one at the
+/// parts' own K slices (one count for all six, else refused), so a fused product's rows carry the separate bits.
 pub const Fused = struct {
     /// Row offsets of the parts in the fused output.
     q: usize,
@@ -76,6 +80,8 @@ pub const Layer = struct {
     mlp_query: u64, // fp32 [H]
     controllers: ?[4]Controller = null, // core layers: attn (q), k, v inputs, then the MLP input
     experts: ex.Layer,
+    tq: ?tq.LayerArgs = null,
+    n_kept: u32 = 0,
 };
 
 pub const Weights = struct {
@@ -86,11 +92,13 @@ pub const Weights = struct {
     embed: u64 = 0, // bf16 [V, H]
     embed_norm: u64 = 0,
     norm: u64 = 0,
-    unembed: Lane = undefined, // the first unpadded_vocab rows
+    unembed: Lane = undefined, // the first unpadded_vocab rows; codes 0 when only the coded head is on the GPU
+    unembed_x: ?bf16x.Bf16x = null, // TF_INKLING2_HEAD_BF16X: the head as pico's exactly coded 12-bit bf16x
     output_query: u64 = 0, // fp32 [H]
     cross_main: u64 = 0, // fp32 [2 core, H]
     cross_kv: u64 = 0,
     ones: u64 = 0, // fp32 [max taps] of 1.0: dense rows' scaled form rounds the dynamic taps to bf16
+    has_tq: bool = false,
     buffers: std.ArrayList(DeviceBuffer) = .empty,
     bytes: usize = 0,
 
@@ -138,6 +146,33 @@ pub const Weights = struct {
         a.all = try view.at(base, 0, f.all, k, sk);
         const lanes = [_]*Lane{ &a.wq, &a.gate, &a.wr, &a.sink, &a.wk, &a.wv };
         for (lanes, parts, offs) |l, t, o| l.* = try view.at(base, o, t.dim(0), k, sk);
+    }
+
+    /// The first `rows` rows of a bf16 [n, k] tensor as bf16x, on the GPU.
+    fn coded(w: *Weights, d: *const cuda.Driver, t: Tensor, rows: usize) !bf16x.Bf16x {
+        const k = t.dim(t.rank - 1);
+        const src = try w.gpa.alloc(u16, rows * k);
+        defer w.gpa.free(src);
+        @memcpy(std.mem.sliceAsBytes(src), t.bytes[0 .. rows * k * 2]);
+        const p = try bf16x.pack(w.gpa, src, rows, k);
+        defer w.gpa.free(p.bytes);
+        var x = p.info;
+        x.ptr = try w.upload(d, p.bytes);
+        std.log.info("Inkling 2 Mini head: bf16x ({d} x {d}, {d:.1} MB for {d:.1} MB bf16, {d} of {d} tiles raw)", .{ rows, k, @as(f64, @floatFromInt(x.bytes)) / 1e6, @as(f64, @floatFromInt(cuda.modelopt.padded(rows) * k * 2)) / 1e6, x.raw, x.tiles });
+        return x;
+    }
+
+    /// The head as a BF16 lane weight in a buffer the caller frees: the coded head decoded (bit for bit) when only
+    /// that is on the GPU, else `owned` false and the weights' own buffer.
+    pub fn headBf16(w: *const Weights, d: *const cuda.Driver, s: cuda.Stream, unpack: cuda.Function) !struct { lane: Lane, buf: DeviceBuffer, owned: bool } {
+        if (w.unembed.codes != 0 or w.unembed_x == null) return .{ .lane = w.unembed, .buf = .{ .d = d, .ptr = 0, .len = 0, .borrowed = true }, .owned = false };
+        const u = w.unembed;
+        var b = try DeviceBuffer.alloc(d, @as(usize, u.npad) * u.k * 2);
+        errdefer b.free();
+        try bf16x.unpack(d, unpack, s, w.unembed_x.?, b.ptr, u.npad);
+        var l = u;
+        l.codes = b.ptr;
+        return .{ .lane = l, .buf = b, .owned = true };
     }
 
     /// A bf16 [n, k] projection (its first `rows` rows) in the lane's order, padded to 128 rows.
@@ -199,6 +234,12 @@ fn admit(gpa: std.mem.Allocator, ck: *core.checkpoint.Checkpoint, c: *const conf
     return error.Inkling2WeightMap;
 }
 
+/// TF_INKLING2_HEAD_BF16X_CHECK=1: keep the BF16 head beside the coded one and compare them at start-up.
+pub fn checkX() bool {
+    const v = std.c.getenv("TF_INKLING2_HEAD_BF16X_CHECK") orelse return false;
+    return v[0] == '1';
+}
+
 /// config.json read and admitted (inkling2_loop, ModelOpt via core), the map checked, then layer by layer to the GPU.
 pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []const u8) !Weights {
     const path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
@@ -225,7 +266,12 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []co
     w.output_query = try raw(&w, d, &ck, "model.llm.attn_res.output_query", .{});
     w.cross_main = try raw(&w, d, &ck, "model.llm.middle_cycle_cross_pass_queries", .{});
     w.cross_kv = try raw(&w, d, &ck, "model.llm.middle_cycle_cross_pass_kv_queries", .{});
-    w.unembed = try w.lane(d, try ck.get("model.llm.unembed.weight"), t.unpadded_vocab);
+    const ue = try ck.get("model.llm.unembed.weight");
+    if (bf16x.on()) {
+        w.unembed_x = try w.coded(d, ue, t.unpadded_vocab);
+        // TF_INKLING2_HEAD_BF16X_CHECK=1: the BF16 head too, for the start-up comparison (mini_model checkHeadX)
+        w.unembed = if (checkX()) try w.lane(d, ue, t.unpadded_vocab) else cuda.modelopt.bf16Weight(0, t.unpadded_vocab, ue.dim(1));
+    } else w.unembed = try w.lane(d, ue, t.unpadded_vocab);
     w.ones = try w.upload(d, std.mem.sliceAsBytes(&@as([64]f32, @splat(1.0))));
     for (w.layers, 0..) |*l, i| {
         l.* = try layer(&w, d, &ck, @intCast(i), prec[i]);
@@ -257,9 +303,9 @@ fn layer(w: *Weights, d: *const cuda.Driver, ck: *core.checkpoint.Checkpoint, i:
     };
     const pre = "model.llm.layers.{d}.attn.";
     try w.fused(d, .{
-        try get(ck, pre ++ "wq_du.weight", L), try get(ck, pre ++ "gate_attn.weight", L),
-        try get(ck, pre ++ "wr_du.weight", L), try get(ck, pre ++ "attn_sink_proj.weight", L),
-        try get(ck, pre ++ "wk_dv.weight", L), try get(ck, pre ++ "wv_dv.weight", L),
+        try get(ck, pre ++ "wq_du.weight", L),          try get(ck, pre ++ "gate_attn.weight", L),
+        try get(ck, pre ++ "wr_du.weight", L),          try get(ck, pre ++ "attn_sink_proj.weight", L),
+        try get(ck, pre ++ "wk_dv.weight", L),          try get(ck, pre ++ "wv_dv.weight", L),
     }, &a);
     if (global) {
         a.k_conv = try raw(w, d, ck, "model.llm.layers.{d}.attn.k_sconv.static_w", L);

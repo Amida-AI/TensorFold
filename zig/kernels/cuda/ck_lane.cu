@@ -32,11 +32,17 @@ struct Tile {
 
 #include "common/unpack8_value.cuh"
 
+struct SplitCols {
+    uint16_t* dst[6];
+    int off[6], w[6], n;
+};
+
 // x e4m3 [M, K] and w e4m3 [npad/64, K/64, 8, 32, 2, 8], both in the fragment order quant8 and the FP8 pack write.
-template <typename C, bool CLUSTER>
+template <typename C, bool CLUSTER, bool ROW_SCALE = false, bool SPLIT = false, int STAGES = tf_ck::STAGES>
 __device__ __forceinline__ void lane(const uint8_t* __restrict__ x, const uint8_t* __restrict__ w, float alpha,
                                      __nv_bfloat16* __restrict__ out, float* __restrict__ part, int M, int N, int K,
-                                     int SK, int group) {
+                                     int SK, int group, const float* __restrict__ row_scales = nullptr,
+                                     const SplitCols* split = nullptr) {
     using T = Tile<C, CLUSTER>;
     constexpr int THREADS = C::THREADS, CH = T::ROW / 16;
     extern __shared__ __align__(128) unsigned char buf[];
@@ -103,6 +109,17 @@ __device__ __forceinline__ void lane(const uint8_t* __restrict__ x, const uint8_
     wait<0>();
     __syncthreads();
     auto put = [&](int row, int col, float v0, float v1) {
+        if constexpr (SPLIT) {
+            if (col >= N) return;
+            int plane = 0;
+            for (; plane < split->n; ++plane)
+                if (col >= split->off[plane] && col < split->off[plane] + split->w[plane]) break;
+            if (plane == split->n) return;
+            __nv_bfloat16* dst = reinterpret_cast<__nv_bfloat16*>(split->dst[plane]) +
+                                 static_cast<size_t>(row) * split->w[plane] + (col - split->off[plane]);
+            *reinterpret_cast<__nv_bfloat162*>(dst) = __floats2bfloat162_rn(v0, v1);
+            return;
+        }
         __nv_bfloat16* dst = out + static_cast<size_t>(row) * N + col;
         if (col + 1 < N && (N & 1) == 0) {
             *reinterpret_cast<__nv_bfloat162*>(dst) = __floats2bfloat162_rn(v0, v1);
@@ -155,7 +172,8 @@ __device__ __forceinline__ void lane(const uint8_t* __restrict__ x, const uint8_
                         if (col + 1 < N) dst[1] = acc[i][j][2 * h + 1];
                         continue;
                     }
-                    put(row, col, acc[i][j][2 * h] * alpha, acc[i][j][2 * h + 1] * alpha);
+                    const float a = ROW_SCALE ? alpha * row_scales[row] : alpha;
+                    put(row, col, acc[i][j][2 * h] * a, acc[i][j][2 * h + 1] * a);
                 }
             }
     }
@@ -180,6 +198,92 @@ TF_CK8(tf_ck8_64s, 64, 64, 1, true, false)
 TF_CK8(tf_ck8_64sc, 64, 64, 1, true, true)
 TF_CK8(tf_ck8_128, 128, 64, 2, true, false)
 TF_CK8(tf_ck8_128c, 128, 128, 2, true, true)
+
+// P3: 128x128 unsplit-K FP8 tensor-core GEMM with per-row input scales and per-tensor weight scale.
+extern "C" __global__ void __launch_bounds__(256)
+    tf_ck8_128_row(const uint8_t* __restrict__ x, const uint8_t* __restrict__ w, float w_scale,
+                   const float* __restrict__ row_scales, __nv_bfloat16* __restrict__ out, int M, int N, int K,
+                   int group) {
+    tf_ck::lane<tf_ck::Cfg<128, 128, 2, 4, true>, false, true>(x, w, w_scale, out, nullptr, M, N, K, 1, group,
+                                                               row_scales);
+}
+
+// Direct 4/6-plane consumer stores from tf_ck8_128_row (eliminates m.s.fused staging and tf_ink2_split_cols).
+extern "C" __global__ void __launch_bounds__(256)
+    tf_ck8_128_row_split(const uint8_t* __restrict__ x, const uint8_t* __restrict__ w, float w_scale,
+                         const float* __restrict__ row_scales, int M, int N, int K, int group,
+                         const tf_ck::SplitCols split) {
+    tf_ck::lane<tf_ck::Cfg<128, 128, 2, 4, true>, false, true, true>(x, w, w_scale, nullptr, nullptr, M, N, K, 1,
+                                                                     group, row_scales, &split);
+}
+
+// The same two tiles on a 3-stage ring (48 KiB): two CTAs share an SM. Same K order, same sums, same stores.
+extern "C" __global__ void __launch_bounds__(256, 2)
+    tf_ck8_128_row3(const uint8_t* __restrict__ x, const uint8_t* __restrict__ w, float w_scale,
+                    const float* __restrict__ row_scales, __nv_bfloat16* __restrict__ out, int M, int N, int K,
+                    int group) {
+    tf_ck::lane<tf_ck::Cfg<128, 128, 2, 4, true>, false, true, false, 3>(x, w, w_scale, out, nullptr, M, N, K, 1,
+                                                                         group, row_scales);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2)
+    tf_ck8_128_row_split3(const uint8_t* __restrict__ x, const uint8_t* __restrict__ w, float w_scale,
+                          const float* __restrict__ row_scales, int M, int N, int K, int group,
+                          const tf_ck::SplitCols split) {
+    tf_ck::lane<tf_ck::Cfg<128, 128, 2, 4, true>, false, true, true, 3>(x, w, w_scale, nullptr, nullptr, M, N, K, 1,
+                                                                        group, row_scales, &split);
+}
+
+// P3: Per-row e4m3 quantization into fragment order (1 block of 256 threads per row).
+extern "C" __global__ void __launch_bounds__(256)
+    tf_ck_quant8_row(const __nv_bfloat16* __restrict__ x, int ldx, int M, int K, uint8_t* __restrict__ out,
+                     float* __restrict__ scales) {
+    __shared__ float sm[8];
+    const int row = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    if (row >= M) return;
+    const __nv_bfloat16* src_row = x + static_cast<size_t>(row) * ldx;
+    float amax = 0.0f;
+    for (int i = tid * 8; i < K; i += 256 * 8) {
+        const uint4 v = *reinterpret_cast<const uint4*>(src_row + i);
+        float f[8];
+        tf_ck::unpack8(v, f);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) amax = fmaxf(amax, fabsf(f[j]));
+    }
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    if (lane == 0) sm[warp] = amax;
+    __syncthreads();
+    if (warp == 0) {
+        amax = lane < 8 ? sm[lane] : 0.0f;
+        for (int o = 4; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        if (lane == 0) {
+            const float sc = amax > 0.0f ? amax / 448.0f : 1.0f;
+            sm[0] = sc;
+            scales[row] = sc;
+        }
+    }
+    __syncthreads();
+    const float inv = 1.0f / sm[0];
+    const int groups = K / 16;
+    for (int grp = tid; grp < groups; grp += 256) {
+        const uint4* src = reinterpret_cast<const uint4*>(src_row + grp * 16);
+        float f[16];
+        tf_ck::unpack8(src[0], *reinterpret_cast<float(*)[8]>(f));
+        tf_ck::unpack8(src[1], *reinterpret_cast<float(*)[8]>(f + 8));
+        uint32_t w[4];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            uint32_t packed = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int k = 2 * q + (j % 2) + 8 * (j / 2);
+                packed |= static_cast<uint32_t>(__nv_cvt_float_to_fp8(f[k] * inv, __NV_SATFINITE, __NV_E4M3)) << (8 * j);
+            }
+            w[q] = packed;
+        }
+        *reinterpret_cast<uint4*>(out + static_cast<size_t>(row) * K + grp * 16) = make_uint4(w[0], w[1], w[2], w[3]);
+    }
+}
 
 // The slices summed in slice order, one fp32 add a slice, then the factor and one bf16 rounding.
 extern "C" __global__ void __launch_bounds__(256)

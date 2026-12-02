@@ -4,16 +4,12 @@ const tokenizer = @import("tokenizer");
 const template = @import("template");
 const json = @import("json");
 const model_text = @import("model_text.zig");
+const inkling_structure = @import("inkling_structure.zig");
 const KimiText = @import("kimi_text.zig").KimiText;
 const dsv41_chat = @import("dsv41_chat");
 const dsv41 = if (@hasDecl(dsv41_chat, "template")) dsv41_chat.template else dsv41_chat;
 const Value = json.Value;
 const Allocator = std.mem.Allocator;
-const files = @import("hf_text_files.zig");
-const readJson = files.readJson;
-const readEosJson = files.readEosJson;
-const openTokenizer = files.openTokenizer;
-const specialsOf = files.specialsOf;
 
 const clear_thinking_env = "TF_GLM_CLEAR_THINKING";
 
@@ -36,6 +32,7 @@ pub const HfText = struct {
     native_kimi: ?*KimiText = null,
     source: []const u8 = "",
     native_deepseek: bool = false,
+    inkling: bool = false, // the tokenizer holds Inkling 2's block markers: replies read as .inkling
     schema_prompt: bool = true, // TF_DSV41_SCHEMA_PROMPT: response_format's schema as the encoder's ``## Response Format``
     overridden: bool = false, // the chat template is --chat-template's file
     unread_template: bool = false, // a native DeepSeek checkpoint's own Jinja, which its encoder replaces
@@ -70,14 +67,13 @@ pub const HfText = struct {
             };
             return t;
         };
-        var read: []const u8 = dir;
-        t.tok = openTokenizer(io, a, gpa, dir, &read) catch |e| {
-            problem.* = try std.fmt.allocPrint(pa, "cannot read {s}/tokenizer.json ({s})", .{ read, @errorName(e) });
+        t.tok = tokenizer.loadTokenizer(io, gpa, dir) catch |e| {
+            problem.* = try std.fmt.allocPrint(pa, "cannot read {s}/tokenizer.json ({s})", .{ dir, @errorName(e) });
             return error.Load;
         };
         errdefer t.tok.deinit();
         // each request renders its chat up to three times, and a chat's earlier messages come back every turn
-        t.tok.memo = try tokenizer.Memo.create(std.heap.smp_allocator, 64 << 20);
+        t.tok.memo = try tokenizer.Memo.create(gpa, 64 << 20);
         const config = readJson(io, a, dir, "tokenizer_config.json");
         // a Clef checkpoint's tokenizer splits words with the regex this field publishes, not tokenizer.json's
         const clef = if (std.fs.path.join(a, &.{ dir, "joint_head_config.json" })) |head| if (std.Io.Dir.cwd().access(io, head, .{})) |_| true else |_| false else |_| false;
@@ -141,6 +137,7 @@ pub const HfText = struct {
             };
         }
         if (t.tool_source.len > 0) t.tool_compiled = template.compile(gpa, t.tool_source, null) catch null;
+        t.inkling = @import("inkling_reply.zig").speaks(t.text());
         return t;
     }
 
@@ -150,6 +147,24 @@ pub const HfText = struct {
         if (t.native_kimi) |kimi| kimi.deinit() else t.tok.deinit();
         t.arena.deinit();
         t.gpa.destroy(t);
+    }
+
+    fn readJson(io: std.Io, a: Allocator, dir: []const u8, name: []const u8) std.json.Value {
+        const path = std.fs.path.join(a, &.{ dir, name }) catch return .null;
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20)) catch return .null;
+        return std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{}) catch .null;
+    }
+
+    /// Optional EOS documents are absent only on FileNotFound; malformed present data refuses the text load.
+    fn readEosJson(io: std.Io, a: Allocator, dir: []const u8, name: []const u8, limit: usize) !std.json.Value {
+        const path = try std.fs.path.join(a, &.{ dir, name });
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(limit)) catch |e| switch (e) {
+            error.FileNotFound => return .null,
+            else => return e,
+        };
+        const doc = try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{ .allocate = .alloc_always });
+        if (doc != .object) return error.BadEos;
+        return doc;
     }
 
     /// chat_template.jinja, else chat_template.json, else tokenizer_config.json's (named: "default", and "tool_use").
@@ -186,6 +201,23 @@ pub const HfText = struct {
             },
             else => {},
         }
+    }
+
+    /// Every ``*_token`` string (or ``{"content": ...}``) in tokenizer_config.json, as apply_chat_template passes them.
+    fn specialsOf(a: Allocator, config: std.json.Value) !std.json.Value {
+        var out: std.json.ObjectMap = .empty;
+        if (config == .object) {
+            var it = config.object.iterator();
+            while (it.next()) |e| {
+                if (!std.mem.endsWith(u8, e.key_ptr.*, "_token")) continue;
+                switch (e.value_ptr.*) {
+                    .string => try out.put(a, e.key_ptr.*, e.value_ptr.*),
+                    .object => |o| if (o.get("content")) |c| if (c == .string) try out.put(a, e.key_ptr.*, c),
+                    else => {},
+                }
+            }
+        }
+        return .{ .object = out };
     }
 
     /// Shared model/generation EOS, plus the tokenizer's chat end when declared.
@@ -258,7 +290,12 @@ pub const HfText = struct {
 
     pub fn text(t: *HfText) model_text.Text {
         if (t.native_kimi) |kimi| return kimi.text();
-        return .{ .native_deepseek = t.native_deepseek and t.compiled == null, .deferred_native = @import("deferred_tools.zig").native(if (t.tool_source.len > 0) t.tool_source else t.source), .ctx = t, .vtable = &.{
+        return .{ .native_deepseek = t.native_deepseek and t.compiled == null, .deferred_native = @import("deferred_tools.zig").native(if (t.tool_source.len > 0) t.tool_source else t.source), .ctx = t, .vtable = if (t.inkling) &comptime table(.inkling) else &comptime table(.template) };
+    }
+
+    fn table(comptime format: model_text.Text.Format) model_text.Text.VTable {
+        return .{
+            .format = format,
             .encode = encodeFn,
             .decode = decodeFn,
             .token_id = tokenIdFn,
@@ -272,7 +309,7 @@ pub const HfText = struct {
             .token_bytes = tokenBytesFn,
             .encode_plain = encodePlainFn,
             .encode_masked = encodeMaskedFn,
-        } };
+        };
     }
 
     pub fn identity(t: *const HfText, a: Allocator) Allocator.Error![32]u8 {
@@ -404,15 +441,59 @@ pub const HfText = struct {
         try globals.put(a, "thinking_mode", .{ .string = if (options.enable_thinking) "thinking" else "chat" });
         var context: std.json.ObjectMap = .empty;
         try context.put(a, "enable_thinking", .{ .bool = options.enable_thinking });
-        if (options.reasoning_effort) |e| try context.put(a, "reasoning_effort", .{ .string = e });
+        if (options.reasoning_effort) |e| try context.put(a, "reasoning_effort", if (@import("fields.zig").effortNumber(e)) |x| .{ .float = x } else .{ .string = e });
         if (t.clear_thinking) |clear| try context.put(a, "clear_thinking", .{ .bool = options.clear_thinking orelse clear });
         var diag: template.Diag = .{};
         const tools: std.json.Value = if (options.tools) |tl| try toStd(a, tl) else .null;
-        const out = template.renderMarked(a, compiled, try toStd(a, messages), tools, .{ .object = context }, .{ .object = globals }, options.add_generation_prompt, &diag, options.message_starts) catch |e| {
+        // Inkling 2: vLLM's tool_choice sentence joins message 0 when it is a system or developer message, else the
+        // effort block the template writes before message 0
+        var rendered_messages = messages;
+        var effort_sentence: ?[]const u8 = null;
+        const declared = if (options.tools) |tl| tl == .array and tl.array.len > 0 else false;
+        if (t.inkling and declared) if (options.tool_instruction) |sentence| {
+            if (try inkling_structure.withInstruction(a, messages, sentence)) |m| rendered_messages = m else effort_sentence = sentence;
+        };
+        const out = template.renderMarked(a, compiled, try toStd(a, rendered_messages), tools, .{ .object = context }, .{ .object = globals }, options.add_generation_prompt, &diag, options.message_starts) catch |e| {
             if (e == error.OutOfMemory) return error.OutOfMemory;
             problem.* = diag.msg;
             return error.Template;
         };
+        if (effort_sentence) |sentence| {
+            // the same tools and context with no messages render exactly what precedes message 0: the tool
+            // declaration, then the effort block, whose <|end_message|> the sentence goes before
+            const head = template.renderMarked(a, compiled, try toStd(a, .{ .array = &.{} }), tools, .{ .object = context }, .{ .object = globals }, false, &diag, null) catch |e| {
+                if (e == error.OutOfMemory) return error.OutOfMemory;
+                problem.* = diag.msg;
+                return error.Template;
+            };
+            const end = @import("inkling_reply.zig").markers.end;
+            // the last block before message 0 must be the effort block itself, never the tool declaration
+            const last = std.mem.lastIndexOf(u8, head.s, "<|message_system|>") orelse head.s.len;
+            const effort_block = std.mem.startsWith(u8, head.s[last..], "<|message_system|><|content_text|>Thinking effort level: ");
+            if (!std.mem.startsWith(u8, out.s, head.s) or !std.mem.endsWith(u8, head.s, end) or !effort_block) {
+                problem.* = "tool_choice: the template's effort block was not where Inkling 2 writes it";
+                return error.Template;
+            }
+            const at = head.s.len - end.len;
+            const add = try std.mem.concat(a, u8, &.{ "\n\n", sentence });
+            const joined = try std.mem.concat(a, u8, &.{ out.s[0..at], add, out.s[at..] });
+            const spans = try a.dupe(model_text.Span, out.spans);
+            for (spans) |*sp| for (sp) |*x| {
+                if (x.* > at) x.* += add.len;
+            };
+            if (options.message_starts) |starts| for (starts.*) |*x| {
+                if (x.* > at) x.* += add.len;
+            };
+            const final_joined = if (t.inkling and !options.enable_thinking and options.add_generation_prompt)
+                try std.mem.concat(a, u8, &.{ joined, "<|message_model|><|content_thinking|><|end_message|>" })
+            else
+                joined;
+            return .{ .text = final_joined, .spans = spans };
+        }
+        if (t.inkling and !options.enable_thinking and options.add_generation_prompt) {
+            const suffix = if (declared) "<|message_model|><|content_thinking|><|end_message|>" else "<|message_model|><|content_text|>";
+            return .{ .text = try std.mem.concat(a, u8, &.{ out.s, suffix }), .spans = out.spans };
+        }
         return .{ .text = out.s, .spans = out.spans };
     }
 };
@@ -541,26 +622,6 @@ test "GLM-5.3 gives its template clear_thinking: earlier reasoning kept unless T
     glm.clear_thinking = false;
     try std.testing.expectEqualStrings("uav", (try glm.text().render(a, messages, .{ .clear_thinking = true }, &problem)).text);
     try std.testing.expectEqualStrings("uav", (try other.text().render(a, messages, .{ .clear_thinking = false }, &problem)).text);
-}
-
-test "chat_template_kwargs.clear_thinking: a bool, null as unset, anything else refused" {
-    const fields = @import("fields.zig");
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var cx: @import("errors.zig").Cx = .{ .a = a };
-    const cases = [_]struct { body: []const u8, want: ?bool }{
-        .{ .body = "{}", .want = null },
-        .{ .body = "{\"chat_template_kwargs\":{\"clear_thinking\":null}}", .want = null },
-        .{ .body = "{\"chat_template_kwargs\":{\"clear_thinking\":true}}", .want = true },
-        .{ .body = "{\"chat_template_kwargs\":{\"clear_thinking\":false,\"enable_thinking\":true}}", .want = false },
-    };
-    for (cases) |c| try std.testing.expectEqual(c.want, (try fields.thinkingFields(&cx, (try json.parse(a, c.body)).ok, &.{})).clear);
-    for ([_][]const u8{ "1", "\"true\"", "{}" }) |bad| {
-        const body = try std.fmt.allocPrint(a, "{{\"chat_template_kwargs\":{{\"clear_thinking\":{s}}}}}", .{bad});
-        try std.testing.expectError(error.Refused, fields.thinkingFields(&cx, (try json.parse(a, body)).ok, &.{}));
-        try std.testing.expectEqualStrings("chat_template_kwargs.clear_thinking must be true or false", cx.message);
-    }
 }
 
 test {

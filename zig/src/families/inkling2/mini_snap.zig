@@ -1,4 +1,6 @@
-//! A stream's prompt-cache state: the 48 visits' K, V (full through `at`, rings' last 1,023) and conv states.
+//! A stream's state at a prompt position (the prompt cache's copy): the 48 visits' K and V, the full ones through
+//! `at` and the sliding rings' last 1,023 positions, and every visit's four conv states. Nothing else carries over
+//! between forwards: blocks, bank and messages are each forward's own.
 const std = @import("std");
 const cuda = @import("cuda");
 const mm = @import("mini_model.zig");
@@ -15,15 +17,17 @@ pub fn tail(window: usize, at: usize) usize {
     return @min(at, window - 1);
 }
 
+/// A cached position's bytes a key head: bf16 rows, or fp8 codes (their scale copied beside them).
 fn rowBytes(m: *const mm.Model) usize {
-    return @as(usize, m.c.local.dim) * 2;
+    return @as(usize, m.c.local.dim) * @as(usize, if (m.kv8) 1 else 2);
 }
 
 fn convWidth(m: *const mm.Model, site: mm.Site) usize {
     return if (site == .k or site == .v) @as(usize, m.c.local.kv) * m.c.local.dim else m.c.hidden;
 }
 
-/// Each copy of `slot`'s state at `at`: per visit K then V in runs of consecutive ring rows, then its conv states.
+/// Each copy of `slot`'s state at `at`, in order: per visit K then V, each head's kept positions in runs of
+/// consecutive ring rows (fp8 caches: each run's codes, then its scales); then the visit's four conv states.
 pub fn each(m: *const mm.Model, slot: usize, at: usize, ctx: anytype, comptime f: fn (@TypeOf(ctx), dev: u64, off: usize, len: usize) anyerror!void) !void {
     const rb = rowBytes(m);
     const kvh: usize = m.c.local.kv;
@@ -40,12 +44,17 @@ pub fn each(m: *const mm.Model, slot: usize, at: usize, ctx: anytype, comptime f
                 const run = @min(at - p, len - row);
                 try f(ctx, base + row * rb, off, run * rb);
                 off += run * rb;
+                if (m.kv8) { // the run's scales: an fp32 a position, [slots][kv][len] as the codes
+                    const sb = m.kvs[side][v] + ((slot * kvh + h) * len + row) * 4;
+                    try f(ctx, sb, off, run * 4);
+                    off += run * 4;
+                }
                 p += run;
             }
         };
         for (std.enums.values(mm.Site)) |site| {
             const n = 3 * convWidth(m, site) * 4;
-            try f(ctx, m.conv[v][@backingInt(site)] + slot * n, off, n);
+            try f(ctx, m.conv[v][@intFromEnum(site)] + slot * n, off, n);
             off += n;
         }
     }

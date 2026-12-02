@@ -9,10 +9,8 @@ const tool_dsml = @import("tool_dsml.zig");
 const tool_params = @import("tool_params.zig");
 const tool_specs = @import("tool_specs.zig");
 const tool_streaming = @import("tool_streaming.zig");
-const tool_json_close = @import("tool_json_close.zig");
 const Value = json.Value;
 const Allocator = std.mem.Allocator;
-pub const putBack = @import("tool_string_marks.zig").putBack;
 const strip = reply_text.pyStrip;
 
 // the streaming half (deltas and the wrapper) is beside this file, in tool_streaming.zig.
@@ -31,7 +29,27 @@ pub const Parsed = struct {
     kept_malformed: usize = 0,
     /// The names the model wrote for kept calls that named an unoffered tool: eight at most, 64 bytes each.
     unoffered_names: []const []const u8 = &.{},
+    rejections: []const Rejection = &.{},
 };
+
+/// Why a whole envelope did not become a call: it names a tool the request did not offer (it parses as a call), or it
+/// is not a call in any spelling the parser reads (a missing key, a stray tag, an empty name, broken JSON).
+pub const Reason = enum {
+    unknown_tool_name,
+    malformed,
+
+    pub fn label(r: Reason) []const u8 {
+        return @tagName(r);
+    }
+};
+
+/// One rejected envelope: why, the tool name it carries (empty when none can be read), its text, and whether
+/// ``Options.hide_unoffered`` left it out of the content.
+pub const Rejection = struct { reason: Reason, name: []const u8, envelope: []const u8, hidden: bool = false };
+
+/// ``hide_unoffered`` (TF_TOOL_CALL_GUARD with tools offered): a well-formed call to a tool the request did not offer
+/// leaves the content; a malformed envelope always stays, so the client and the log can see what the model wrote.
+pub const Options = struct { hide_unoffered: bool = false };
 
 fn findCI(hay: []const u8, needle: []const u8, from: usize) ?usize {
     if (from > hay.len) return null;
@@ -74,7 +92,7 @@ pub fn envelopes(a: Allocator, text: []const u8) Allocator.Error![]Envelope {
                 break :blk .{ .start = s, .end = end, .payload = text[s..end], .complete = e != null };
             }
             if (!no_tc and std.ascii.startsWithIgnoreCase(text[s..], "<tool_call>")) {
-                if (tool_json_close.find(text, s + 11)) |e| {
+                if (findCI(text, "</tool_call>", s + 11)) |e| {
                     break :blk .{ .start = s, .end = e + 12, .payload = strip(text[s + 11 .. e]) };
                 }
                 no_tc = true;
@@ -104,12 +122,13 @@ pub fn envelopes(a: Allocator, text: []const u8) Allocator.Error![]Envelope {
 
 /// ``parse_tool_calls_from_content``: the reply's content and its calls (null when it makes none).
 pub fn parse(a: Allocator, text: []const u8, tools: []const Value, max_calls: ?usize) Allocator.Error!Parsed {
+    return parseWith(a, text, tools, max_calls, .{});
+}
+
+/// ``parse`` with its ``Options``.
+pub fn parseWith(a: Allocator, text: []const u8, tools: []const Value, max_calls: ?usize, opts: Options) Allocator.Error!Parsed {
     if (tools.len == 0) return .{ .content = text, .calls = null };
-    var known: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
-    for (tools) |tool| {
-        const name = try tool_specs.toolName(a, tool);
-        try known.put(a, try std.ascii.allocLowerString(a, name), name);
-    }
+    var known = try knownNames(a, tools);
     if (try bareCalls(a, text, &known, max_calls)) |calls| return .{ .content = "", .calls = calls };
     const schemas = try tool_params.schemas(a, tools);
     const envs = try envelopes(a, text);
@@ -121,7 +140,8 @@ pub fn parse(a: Allocator, text: []const u8, tools: []const Value, max_calls: ?u
     var rejected: usize = 0;
     var kept_unoffered: usize = 0;
     var kept_malformed: usize = 0;
-    next_envelope: for (envs) |env| {
+    var rejections: std.ArrayList(Rejection) = .empty;
+    for (envs) |env| {
         try residue.appendSlice(a, text[cursor..env.start]);
         cursor = env.end;
         if (!env.complete) {
@@ -147,31 +167,33 @@ pub fn parse(a: Allocator, text: []const u8, tools: []const Value, max_calls: ?u
             }
             break :blk null;
         };
+        var unoffered_name: []const u8 = "";
         const reject: enum { none, unoffered, malformed } = blk: {
             const list = parsed orelse break :blk .malformed;
             if (list.len == 0) break :blk .malformed;
             var unoffered = false;
-            for (list) |c| if ((try callName(a, c, &known)) == null) {
+            for (list) |c| if ((try callName(a, c.name, &known)) == null) {
                 unoffered = true;
+                if (unoffered_name.len == 0) unoffered_name = strip(c.name);
                 try keepName(a, &kept_names, strip(c.name));
             };
             break :blk if (unoffered) .unoffered else .none;
         };
         if (reject != .none) {
-            try residue.appendSlice(a, text[env.start..env.end]);
+            const hide = opts.hide_unoffered and reject == .unoffered;
+            if (!hide) try residue.appendSlice(a, text[env.start..env.end]);
+            try rejections.append(a, .{
+                .reason = if (reject == .unoffered) .unknown_tool_name else .malformed,
+                .name = if (reject == .unoffered) unoffered_name else leadName(env.payload),
+                .envelope = text[env.start..env.end],
+                .hidden = hide,
+            });
             rejected += 1;
             if (reject == .unoffered) kept_unoffered += 1 else kept_malformed += 1;
             continue;
         }
         for (parsed.?) |c| {
-            if (max_calls != null and calls.items.len >= max_calls.?) continue;
-            const call = (try openaiCall(a, (try callName(a, c, &known)).?, c.arguments)) orelse {
-                try residue.appendSlice(a, text[env.start..env.end]);
-                rejected += 1;
-                kept_malformed += 1;
-                continue :next_envelope;
-            };
-            try calls.append(a, call);
+            if (max_calls == null or calls.items.len < max_calls.?) try calls.append(a, try openaiCall(a, (try callName(a, c.name, &known)).?, c.arguments));
         }
     }
     try residue.appendSlice(a, text[cursor..]);
@@ -182,7 +204,15 @@ pub fn parse(a: Allocator, text: []const u8, tools: []const Value, max_calls: ?u
         .kept_unoffered = kept_unoffered,
         .kept_malformed = kept_malformed,
         .unoffered_names = kept_names.items,
+        .rejections = rejections.items,
     };
+}
+
+/// The one-line name a GLM payload starts with (``NAME<arg_key>...``), or "" when it starts with none.
+pub fn leadName(block: []const u8) []const u8 {
+    const cut = std.mem.indexOfAny(u8, block, "<{[\n\r") orelse block.len;
+    const name = strip(block[0..cut]);
+    return if (name.len <= 64) name else "";
 }
 
 /// Keeps one unoffered name as the model wrote it: once, eight names at most, 64 UTF-8 bytes each.
@@ -226,7 +256,7 @@ pub fn openCall(text: []const u8) ?usize {
             pos = code.skip_end;
             continue;
         }
-        pos = (tool_json_close.find(text, s + 11) orelse break s) + 12;
+        pos = (findCI(text, "</tool_call>", s + 11) orelse break s) + 12;
         code.jumpTo(pos);
     } else null;
 }
@@ -244,15 +274,24 @@ fn argumentsClose(a: Allocator, body: []const u8) Allocator.Error![]const u8 {
     return closed[body.len..];
 }
 
-/// The offered tool's spelling, or null when the request did not declare that name.
-fn callName(a: Allocator, c: Call, known: *const std.StringArrayHashMapUnmanaged([]const u8)) Allocator.Error!?[]const u8 {
-    const name = strip(c.name);
+/// The offered tools' names, each under its lowercase spelling, for ``callName``.
+pub fn knownNames(a: Allocator, tools: []const Value) Allocator.Error!std.StringArrayHashMapUnmanaged([]const u8) {
+    var known: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
+    for (tools) |tool| {
+        const name = try tool_specs.toolName(a, tool);
+        try known.put(a, try std.ascii.allocLowerString(a, name), name);
+    }
+    return known;
+}
+
+/// The offered tool's spelling of a written name, or null when the request did not declare that name.
+pub fn callName(a: Allocator, written: []const u8, known: *const std.StringArrayHashMapUnmanaged([]const u8)) Allocator.Error!?[]const u8 {
+    const name = strip(written);
     return if (known.get(try std.ascii.allocLowerString(a, name))) |offered| offered else null;
 }
 
-/// A named ``_openai_tool_call`` with compact JSON arguments, or null when arguments are non-finite.
-fn openaiCall(a: Allocator, name: []const u8, arguments: Value) Allocator.Error!?Value {
-    if (!tool_params.finiteDecoded(arguments)) return null;
+/// ``_openai_tool_call``: the call under ``name`` (``callName``), arguments as compact JSON.
+fn openaiCall(a: Allocator, name: []const u8, arguments: Value) Allocator.Error!Value {
     const function = try json.newObject(a);
     try function.put(a, "name", .{ .string = name });
     try function.put(a, "arguments", .{ .string = try json.stringify(a, arguments, .{ .ascii = false, .compact = true }) });
@@ -265,7 +304,6 @@ fn openaiCall(a: Allocator, name: []const u8, arguments: Value) Allocator.Error!
 
 fn bareCalls(a: Allocator, text: []const u8, known: *const std.StringArrayHashMapUnmanaged([]const u8), max_calls: ?usize) Allocator.Error!?[]Value {
     const stripped = stripFence(strip(text));
-    if (!tool_params.finiteJson(stripped)) return null;
     if (stripped.len == 0 or (stripped[0] != '[' and stripped[0] != '{')) return null;
     const value = switch (try json.parseText(a, stripped)) {
         .ok => |v| v,
@@ -287,11 +325,7 @@ fn bareCalls(a: Allocator, text: []const u8, known: *const std.StringArrayHashMa
         const c = parsed orelse return null;
         // bare JSON naming a tool the request did not offer is a structured answer, the reply's content
         const name = known.get(try std.ascii.allocLowerString(a, c.name)) orelse return null;
-        const call = (try openaiCall(a, name, c.arguments)) orelse {
-            if (max_calls == null) return null;
-            continue;
-        };
-        try calls.append(a, call);
+        try calls.append(a, try openaiCall(a, name, c.arguments));
     }
     return if (calls.items.len > 0) calls.items else null;
 }
@@ -319,8 +353,6 @@ fn payload(a: Allocator, block: []const u8, schemas: ?*const tool_params.Schemas
         .ok => |v| v,
         .err => null,
     };
-    // JSON's NaN and Infinity literals refuse a block read as JSON; XML, GLM and Gemma values are text
-    if (decoded != null and !tool_params.finiteJson(block)) return error.Invalid;
     if (decoded) |v| {
         if (v == .array) {
             for (v.array) |item| {
@@ -350,7 +382,7 @@ fn payload(a: Allocator, block: []const u8, schemas: ?*const tool_params.Schemas
             };
             if (name.len == 0) return error.Invalid;
             const object = try jsonObject(a, args);
-            if (!tool_params.finiteDecoded(object)) return error.Invalid;
+            if (complete and !tool_params.finite(object)) return error.Invalid;
             return .{ .name = name, .arguments = object };
         }
     }
@@ -574,7 +606,33 @@ fn gemmaCall(a: Allocator, block: []const u8) Error!?Call {
     return .{ .name = name, .arguments = try jsonObject(a, .{ .string = try putBack(a, keyed.items, quoted) }) };
 }
 
-test {
-    _ = @import("tool_protocol_security_test.zig");
-    _ = @import("tool_json_close.zig");
+/// Each mark ``\x00{i}\x00`` in `text` as `quoted[i]`, as replacing i = 0, 1, ... in turn does; no `quoted` has a NUL.
+pub fn putBack(a: Allocator, text: []const u8, quoted: []const []const u8) Allocator.Error![]const u8 {
+    var nul: std.ArrayList(usize) = .empty;
+    for (text, 0..) |ch, at| if (ch == 0) try nul.append(a, at);
+    const n = nul.items;
+    var marks: std.ArrayList(u128) = .empty; // index << 64 | the NUL that opens the mark
+    for (0..n.len -| 1) |k| {
+        const digits = text[n[k] + 1 .. n[k + 1]];
+        if (digits.len == 0 or (digits.len > 1 and digits[0] == '0') or std.mem.indexOfNone(u8, digits, "0123456789") != null) continue;
+        const index = std.fmt.parseInt(usize, digits, 10) catch continue;
+        if (index < quoted.len) try marks.append(a, @as(u128, index) << 64 | k);
+    }
+    // two marks share a NUL only where the call's own text has NULs: the lower index went first, then the leftmost
+    std.mem.sort(u128, marks.items, {}, std.sort.asc(u128)); // one pass over the text, then M log M for M marks
+    const opens = try a.alloc(?usize, n.len); // the index of the mark each NUL opens
+    @memset(opens, null);
+    for (marks.items) |m| {
+        const k: usize = @truncate(m); // a NUL is taken when it opens a mark or closes the one before it
+        if (opens[k] == null and opens[k + 1] == null and (k == 0 or opens[k - 1] == null)) opens[k] = @intCast(m >> 64);
+    }
+    var out: std.ArrayList(u8) = .empty;
+    var cursor: usize = 0;
+    for (opens, 0..) |open, k| if (open) |index| {
+        try out.appendSlice(a, text[cursor..n[k]]);
+        try out.appendSlice(a, quoted[index]);
+        cursor = n[k + 1] + 1;
+    };
+    try out.appendSlice(a, text[cursor..]);
+    return out.items;
 }

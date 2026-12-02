@@ -11,6 +11,7 @@ pub fn budgets(e: *Engine, plans: []const win.Plan, heads: []const usize, out: [
     const probs = try a.alloc([]const f64, plans.len);
     const neural = try a.alloc(bool, plans.len);
     const sampled = win.anySampled(plans);
+    if (e.cfg.fresh_holds and plans.len > 1) return freshHolds(e, plans, heads, out);
     const limits = try costLimits(e, plans, heads, sampled, out);
     var live: usize = 0;
     for (plans, fixed, probs, neural, 0..) |p, *fx, *pr, *head, i| {
@@ -67,6 +68,23 @@ pub fn budgets(e: *Engine, plans: []const win.Plan, heads: []const usize, out: [
         budget.* = if (neural[i]) counts[i] else 0;
     }
     if (limits) |l| if (e.cfg.granted_depth) try payReserved(e, l.who, probs, heads, sampled, out);
+}
+
+/// Model.fresh_holds: every drafting stream of a shared round holds its deepest chain. A fixed block costs the same at
+/// any depth and its chances are this round's own, so the verify allocation (windows.allocate) prices its rows by them;
+/// a stale grant never keeps a stream from drafting. Streams that are forced, copying, paused or done hold none.
+fn freshHolds(e: *Engine, plans: []const win.Plan, heads: []const usize, out: []i64) !void {
+    for (heads, out) |i, *budget| {
+        const s = plans[i].stream;
+        budget.* = 0;
+        if (s.finished or s.paused or s.force.items.len > 0 or !s.drafts) continue;
+        if ((try win.copyProposal(e, s)).tokens.len > 0) continue;
+        const cap = if (e.backend.vtable.draft_capacity) |f| f(e.backend.ptr, s) else e.cfg.most_drafts;
+        const shared = if (e.cfg.shared_drafts > 0) e.cfg.shared_drafts else e.cfg.most_drafts;
+        const chain = if (e.cfg.shared_mtp_cap > 0) e.cfg.shared_mtp_cap else e.cfg.most_drafts;
+        budget.* = @min(cap, shared, chain, e.cfg.most_drafts, @as(u32, @intCast(@max(0, s.draftRoom() - 1))));
+    }
+    depth.Rule.capPass(out, e.rule.batch_rows);
 }
 
 // Copy lookups may advance a proposer's backoff; the reservation loop, not this depth cap, asks it once.

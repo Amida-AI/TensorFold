@@ -20,6 +20,7 @@ const responses = @import("responses.zig");
 const grammar = @import("grammar.zig");
 const clock = @import("clock.zig");
 const tool_grammar = @import("tool_grammar.zig");
+const inkling_structure = @import("inkling_structure.zig");
 const chunk_plan = @import("chunk_plan.zig");
 const log = @import("log.zig");
 const live = @import("live.zig");
@@ -31,12 +32,89 @@ const Value = json.Value;
 const Cx = errors.Cx;
 const Allocator = std.mem.Allocator;
 /// auto compacts near the window. fraction compacts past that share of it.
-pub const CompactAt = @import("server_config.zig").CompactAt;
+pub const CompactAt = union(enum) { auto, fraction: f64 };
 pub const Identity = @import("identity.zig").Identity;
 /// The most a kept-alive connection's arena keeps between requests; a longer request's memory goes back.
 pub const connection_arena_limit: usize = 1 << 20;
 
-pub const Config = @import("server_config.zig").Config;
+pub const Config = struct {
+    browser: request_guard.Policy = .{},
+    allowed_controls: ?@import("drama_allow.zig").Policy = null,
+    redraw: @import("speech_redraw.zig").Policy = .{},
+    sse_keepalive_s: f64 = 15,
+    served_name: []const u8,
+    model_dir: []const u8 = "",
+    /// --voices, --default-voice, --request-voices and --manage-voices; the last two off keep the startup catalog.
+    voice: @import("voice_cli.zig").Config = .{},
+    /// The served name first, then aliases, without repeats.
+    model_ids: []const []const u8,
+    /// Ids a request may name for background priority by default (--name-priority); each is in model_ids.
+    background_ids: []const []const u8 = &.{},
+    default_max_tokens: i64 = 4096,
+    enable_thinking: bool = true,
+    reasoning_effort: ?[]const u8 = null,
+    thinking_budget: i64 = 0,
+    /// With thinking on, reply tokens the reasoning may use beyond the request's max_tokens (0: none).
+    thinking_reserve: i64 = 0,
+    loop_guard: bool = false,
+    /// --loop-guard-stop: a guarded reply ends where the guard fires, with a loop error and no answer or calls.
+    loop_stop: bool = false,
+    tool_think_close: bool = false, // --tool-think-close: a required or named call closes thinking in time
+    keep_warm_s: i64 = 900, // seconds the idle keepalive runs after the last request ends (0: off)
+    /// Seconds of idle past the last request before the engine closes; the next request reloads it (0: never).
+    idle_unload_s: i64 = 0,
+    dashboard: bool = false,
+    /// Sampling when a request names none (generation_config.json and the serve flags), or null for greedy.
+    default_sampling: ?Value = null,
+    /// --instruct-sampling's set, for a sampled chat request with thinking off (family_sampling.resolveInstruct).
+    instruct_sampling: ?Value = null,
+    use_drafts: bool = true,
+    /// --vision-urls: image parts may name public HTTPS URLs, fetched before admission (media_fetch.zig).
+    vision_urls: bool = false,
+    /// --vision-pdf: file/input_file and data:application/pdf parts are rendered via PDFium (pdf.zig).
+    vision_pdf: bool = false,
+    seed_salt: i64 = 0,
+    silence_mid: bool = false,
+    silence_guard: bool = false,
+    cfg: ?@import("drama_cfg.zig").Options = null,
+    prompt_seed: bool = false, // --prompt-seed: historical prompt-keyed sampling when a request omits its seed
+    /// TENSORFOLD_REQUEST_LOG: where chat and completion bodies are appended; null: nowhere.
+    request_log: ?[]const u8 = null,
+    journal: ?*@import("request_journal.zig").Journal = null, // serve owns TENSORFOLD_REQUEST_JOURNAL
+    /// TENSORFOLD_PHASE_METRICS=1: /metrics adds the queue phase's histogram; unset, its families are as before.
+    phase_metrics: bool = false,
+    /// The Spark server's keys in each reply's ``tensorfold`` block (spark_wire.zig): DeepSeek-V4, or TENSORFOLD_WIRE.
+    spark_stats: bool = false,
+    /// Null keeps every reply identical to a server that has no compaction.
+    compact_at: ?CompactAt = null,
+    /// Tokens of the recent tail kept whole. Null uses min(20000, a quarter of the window).
+    compact_keep: ?u32 = null,
+    /// Directory of the stored note, or null when notes are not stored.
+    compact_memory: ?[]const u8 = null,
+    /// --slide-graph: the file holding the Sliding Weights fact graph; null keeps the graph in memory.
+    slide_graph: ?[]const u8 = null,
+    slide_drift_gate: bool = false,
+    slide_take_out_check: bool = false, // TF_SLIDE_TAKE_OUT_CHECK=1 with --slide, read once at start
+    slide_forget_fail: u32 = 0, // a fact a delete fails to check, to test its put-back (0: none; test-hook builds)
+    /// --cortheon: Cortheon's program and server-run web research for chat requests; off changes no reply.
+    cortheon: bool = false,
+    /// BRAVE_SEARCH_API_KEY: Cortheon searches through Brave instead of DuckDuckGo.
+    cortheon_search_key: ?[]const u8 = null,
+    /// --learn-conversations: /v1/imprint answers; without it each of its routes refuses and names the flag.
+    saved_conversations: bool = false,
+    timeouts: http_conn.Timeouts = .{},
+    max_connections: u32 = @import("http_admission.zig").default_limit,
+    /// --max-connections-per-address, --trusted-proxy: one address's share from three quarters full.
+    peering: @import("http_admission.zig").Peering = .{},
+    /// --max-inflight, --max-inflight-per-key, --requests-per-second, --request-burst; all zero: no admission.
+    admission: @import("request_admission.zig").Limits = .{},
+    /// The open /health names these after its other keys; empty fields are left out.
+    identity: Identity = .{},
+    /// The process environment GET /v1/benchmark/manifest reads (revision and the hardware probe); null: none.
+    environ: ?*const std.process.Environ.Map = null,
+    /// TENSORFOLD_TOOL_ID_KEY_FILE's key (tool_id_key.zig), which `Server.init` takes and zeroes; null: a random key.
+    tool_id_key: ?*@import("ids.zig").Key = null,
+};
 
 /// --name-priority: background by default when the id the request names is configured (openai.replyModel parity).
 pub fn namedBackground(config: Config, f: Value) bool {
@@ -83,7 +161,7 @@ pub const Server = struct {
     store: responses.Store,
     background_jobs: @import("responses_background.zig").Manager = .{}, // background: true responses still running
     ws_cache_bytes: std.atomic.Value(usize) = .init(0), // Responses socket cache bytes (ws_cache.zig)
-    tool_ids: @import("ids.zig").Key, // every tool-call id's and cache salt's key: the config's, else this server's own
+    tool_ids: @import("ids.zig").Key, // every tool-call id's key: the config's, else this server's own
     next_id: std.atomic.Value(u64) = .init(1),
     /// Connections open now; a stop waits for them before freeing what they read.
     open_connections: std.atomic.Value(u32) = .init(0),
@@ -153,12 +231,15 @@ pub const Server = struct {
         srv.eos = try a.dupe(u32, text.eosIds());
         if (text.tokenId(reply_text.channel_markers.close) != null) srv.markers = reply_text.channel_markers;
         const minimax = text.tokenId(reply_text.mm_markers.close) != null;
-        if (minimax) srv.markers = reply_text.mm_markers else if (srv.info.reasoning_optional and std.mem.eql(u8, srv.markers.close, reply_text.think_markers.close)) srv.markers.optional = true;
+        if (minimax) srv.markers = reply_text.mm_markers;
         srv.close_id = text.tokenId(srv.markers.close);
         srv.recipients = recipient_reply.detect(text);
         const source = text.templateSource();
         srv.effort_levels = try fields.effortLevels(a, source);
         if (srv.recipients and srv.effort_levels.len > 0) srv.off_effort = fields.coerceEffort("minimal", srv.effort_levels);
+        // Inkling 2's template has no enable_thinking: thinking off is its lowest effort, "none" (0.0); left unset the
+        // template writes its default 0.9 and the model thinks at full effort whatever the request asked
+        if (text.vtable.format == .inkling and std.mem.indexOf(u8, source, "reasoning_effort") != null) srv.off_effort = "none";
         // MiniMax-M3's template decides on its own; thinking off closes the block in the prompt (prompt.zig)
         srv.thinking_switch = minimax or std.mem.indexOf(u8, source, "enable_thinking") != null or
             std.mem.indexOf(u8, source, "thinking_mode") != null;
@@ -271,23 +352,36 @@ pub const Server = struct {
     }
 
     /// The grammar a request asks for, or its refusal when the engine cannot enforce it.
-    pub fn checkFeatures(srv: *Server, cx: *Cx, f: Value, has_tools: bool, thinking: bool, prompt_ids: []const u32, tools: []const Value, request: *api.Request) errors.Refused!void {
+    pub fn checkFeatures(srv: *Server, cx: *Cx, f: Value, has_tools: bool, thinking: bool, chat: bool, prompt_ids: []const u32, tools: []const Value, request: *api.Request) errors.Refused!void {
         _ = prompt_ids;
         errdefer srv.release(false, request.*); // a refused request frees what it compiled here
         const required = if (f.get("tool_call_required")) |r| r.truthy() else false;
         const one_call = if (f.get("tool_call_single")) |x| x.truthy() else false;
         const all = has_tools and !required and (tool_grammar.autoAllEnv() catch return cx.fail(.server, "invalid TF_DSV41_TOOL_GRAMMAR: expected 0 or 1", .{}));
+        // Inkling 2's chat replies are blocks: its grammars frame the payload in them, from the reply's first token
+        const inkling = srv.text.vtable.format == .inkling;
+        const inkling_chat = inkling and chat;
         if (has_tools and required) {
             if (!srv.info.capability(.structures)) return cx.fail(.request, "backend '{s}' cannot enforce tool_choice \"required\" or a named function: it has no token grammar support; send \"auto\" or \"none\"", .{srv.backendName()});
-            request.structure = try tool_grammar.structure(srv, cx, tools, !one_call, thinking);
-        } else if (has_tools and srv.info.capability(.structures) and tool_grammar.autoWanted(tools, all) and srv.grammarCompiler() != null) {
+            if (inkling) {
+                const text = try inkling_structure.calls(srv, cx, tools, !one_call, true);
+                if (text.len > grammar.max_text) return cx.fail(.request, "tools: the tools' names and schemas make a {d}-byte grammar, more than the {d} KiB a grammar may be", .{ text.len, grammar.max_text / 1024 });
+                const reason = try std.fmt.allocPrint(cx.a, "tool_choice \"required\" or a named function on backend '{s}'", .{srv.backendName()});
+                var st = try srv.compiledStructure(cx, .structural_tag, text, reason, false);
+                st.field = "tool_choice";
+                request.structure = st;
+            } else request.structure = try tool_grammar.structure(srv, cx, tools, !one_call, thinking);
+        } else if (!inkling and has_tools and srv.info.capability(.structures) and tool_grammar.autoWanted(tools, all) and srv.grammarCompiler() != null) {
             // auto with a strict tool (any, TENSORFOLD_TOOL_GRAMMAR=1): text or calls; no grammar library, no grammar
             request.structure = try tool_grammar.optionalStructure(srv, cx, tools, all, !one_call, thinking);
         }
         if (try grammar.spec(cx, f)) |s| {
             if (!srv.info.capability(.structures)) return cx.refuse("structured output (response_format and the guided_* fields) is not supported by this engine yet");
             if (s.text.len > grammar.max_text) return cx.fail(.request, "{s}: the grammar is {d} bytes, more than the {d} KiB a grammar may be", .{ s.field, s.text.len, grammar.max_text / 1024 });
-            const st = try srv.compiledStructure(cx, s.kind, s.text, s.field, thinking);
+            const st = if (inkling_chat and s.kind != .structural_tag)
+                try srv.compiledStructure(cx, .structural_tag, try inkling_structure.framed(srv, cx, s), s.field, false)
+            else
+                try srv.compiledStructure(cx, s.kind, s.text, s.field, thinking and !inkling_chat);
             if (request.structure) |tool| tool.free();
             request.structure = st;
         }
@@ -302,7 +396,6 @@ pub const Server = struct {
 
     /// A request's grammar, compiled once here and handed to the engine (a 400 with xgrammar's reason if it cannot be).
     pub fn compiledStructure(srv: *Server, cx: *Cx, kind: grammar.Kind, text: []const u8, field: []const u8, thinking: bool) errors.Refused!api.Structure {
-        try grammar.checkNesting(cx, kind, text, field);
         const c = srv.grammarCompiler() orelse return cx.fail(.request, "{s}: {s}", .{ if (kind == .structural_tag) field else "structured output", srv.grammar_problem.? });
         var err: [512]u8 = undefined;
         const compiled = c.compile(srv.io, @fromBackingInt(@intCast(@backingInt(kind))), text, &err) catch
@@ -437,7 +530,7 @@ pub const Server = struct {
             conn.key_digest = m.digest;
             conn.key_scopes = m.scopes;
         }
-        if (!auth.gatedRequest(conn.method, conn.path, keys.metrics_open)) return true;
+        if (!auth.gatedRequestWith(conn.method, conn.path, keys.metrics_open, keys.dashboard_open)) return true;
         const path = auth.routePath(conn.path);
         // a Responses WebSocket upgrade opens with an inference key; the socket checks each response.create again
         const upgrade = @import("ws_upgrade.zig").requested(conn) and std.mem.eql(u8, responses.route(path) orelse "-", "");
@@ -507,6 +600,18 @@ fn needsUserAfterTool(source: []const u8) bool {
     return std.mem.indexOf(u8, source, "No user query found") != null;
 }
 
-test {
-    _ = @import("server_queue_phase_test.zig");
+test "queue phase: server notes measured waits only when explicitly enabled" {
+    const defaults: Config = .{ .served_name = "test", .model_ids = &.{"test"} };
+    try std.testing.expect(!defaults.phase_metrics);
+    for ([_]bool{ false, true }) |enabled| {
+        var srv: Server = undefined;
+        srv.io = std.testing.io;
+        srv.metrics = .{ .gpa = std.testing.allocator, .phases = enabled };
+        defer srv.metrics.deinit();
+        srv.noteRequest(10, 0, 3, 0, 0, 2, clock.nowNs(srv.io), null, null, 0.25, 0.3);
+        try std.testing.expectEqual(@as(u64, if (enabled) 1 else 0), srv.metrics.queue.n);
+        srv.noteRequest(10, 0, 3, 0, 0, 2, clock.nowNs(srv.io), null, null, null, null);
+        try std.testing.expectEqual(@as(u64, if (enabled) 1 else 0), srv.metrics.queue.n);
+        try std.testing.expectEqual(@as(u64, 6), srv.metrics.generation);
+    }
 }

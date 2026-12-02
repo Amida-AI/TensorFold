@@ -29,6 +29,7 @@ pub const Model = struct {
     draft_prior: []const f64 = &.{}, // the head's acceptance by depth until a stream has its own
     depth_rate: f64 = 0, // the newest round's weight in a depth's acceptance estimate (0: the core's)
     plain_guard: bool = false, // plain rounds compete with drafted depths
+    copy_guard: bool = false, // a lone stream's copies compete with its own plain rounds (a family opts in)
     draft_confidence: ?f64 = null,
     floor_rates: bool = false, // Constants.floor_rates: a head whose steps cost more than the floor's cut saves
     drafts: u32 = 1, // head drafts a round at most
@@ -47,6 +48,8 @@ pub const Model = struct {
     shared_costs: []const Cost = &.{}, // shared forwards' ms by total rows (timed at load)
     draft_probabilities: bool = false, // the head gives each drafted node's chance of landing
     granted_depth: bool = false, // with draft_probabilities: every stream drafts its last grant plus a slack
+    fresh_holds: bool = false, // granted_depth: shared rounds hold every drafting stream at full depth (Facts.fresh_holds)
+    fresh_lone: bool = false, // granted_depth: a lone stream's grant of none holds again (Facts.fresh_lone)
     draft_slack: u32 = 0, // drafts past a stream's last grant, short or not (0: the Constants' own)
     draft_streams: bool = false, // the head drafts every stream of a shared round in one batch
     plain_streams: u32 = 0, // a shared round with this many streams or more drafts none (0: off)
@@ -77,6 +80,7 @@ pub const Config = struct {
     speculate_early: bool,
     pipelined: bool,
     plain_guard: bool,
+    copy_guard: bool = false, // Model.copy_guard: off unless the family sets it (lanes/lone_copy.zig)
     most_drafts: u32,
     draft_confidence: ?f64 = null,
     family_streams: bool,
@@ -84,6 +88,8 @@ pub const Config = struct {
     batch_streams: u32,
     node_probabilities: bool,
     granted_depth: bool = false, // Model.granted_depth
+    fresh_holds: bool = false, // Model.fresh_holds
+    fresh_lone: bool = false, // Model.fresh_lone
     plain_streams: u32 = 0, // Model.plain_streams
     fill_lanes: u32 = 0, // rows a window may grow to with suffix-match branches (0: off; lanes/fill.zig)
     fill_match: u32 = 8, // context tokens a suffix-match branch must match (shorter ones are coincidental phrases)
@@ -166,6 +172,7 @@ pub const Config = struct {
             .speculate_early = m.speculate_early and !(m.root_copies and m.copy_drafts),
             .pipelined = m.gpu_tokens,
             .plain_guard = m.plain_guard,
+            .copy_guard = m.copy_guard,
             .most_drafts = @min(m.drafts, @min(width - 1, max_draft)),
             .draft_confidence = m.draft_confidence,
             .family_streams = streams,
@@ -173,6 +180,8 @@ pub const Config = struct {
             .batch_streams = if (streams) (if (m.max_streams != 0) m.max_streams else 32) else 1,
             .node_probabilities = m.draft_probabilities or m.draft_confidence != null,
             .granted_depth = m.granted_depth and m.draft_probabilities,
+            .fresh_holds = m.fresh_holds and m.granted_depth and m.draft_probabilities,
+            .fresh_lone = m.fresh_lone and m.granted_depth and m.draft_probabilities,
             .plain_streams = m.plain_streams,
             .draft_streams = m.draft_streams,
             .head_trees = m.head_trees,

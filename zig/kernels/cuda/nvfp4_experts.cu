@@ -6,6 +6,8 @@
 
 #include "experts.cuh"
 #include "common/fp_pairs.cuh"
+#include "mma4.cuh"
+#include "nvfp4q.cuh"
 
 namespace tf_nvfp4_experts {
 
@@ -23,8 +25,40 @@ struct Stage {
   uint2 xa[2], xb[2];
 };
 
-template <int M>
+template <int M, bool NATIVE = false>
 __device__ __forceinline__ void compute_stage(float (&acc)[M][1][NTW][4], const Stage<M>& st, bool hi) {
+#if TF_FP_NATIVE
+  if constexpr (NATIVE) {
+#pragma unroll
+    for (int m = 0; m < M; ++m)
+#pragma unroll
+      for (int j = 0; j < NTW; ++j) {
+        const uint32_t word = comp(st.w[m], j);
+        const uint32_t lo = word & 0x0F0F0F0Fu, hi_n = (word >> 4) & 0x0F0F0F0Fu;
+        const uint32_t x = lo | (lo >> 12), y = hi_n | (hi_n >> 12);
+        const int sh = (j & 1) * 16;
+        float(&a)[4] = acc[m][0][j];
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          const uint32_t b0 = tf_common::e2m1x2(h ? x >> 8 : x);
+          const uint32_t b1 = tf_common::e2m1x2(h ? y >> 8 : y);
+          float p[4] = {0.f, 0.f, 0.f, 0.f};
+          mma(p, st.xa[h].x, st.xb[h].x, st.xa[h].y, st.xb[h].y, b0, b1);
+          const uint32_t sw = comp(st.s[m], 2 * h + (j >> 1));
+          const uint32_t sp = tf_common::e4m3x2(sw >> sh);
+          const float s0 = __uint_as_float((sp & 0xFFFFu) << 16);
+          const float s1 = __uint_as_float(sp & 0xFFFF0000u);
+          a[0] = fmaf(p[0], s0, a[0]);
+          a[1] = fmaf(p[1], s1, a[1]);
+          if (hi) {
+            a[2] = fmaf(p[2], s0, a[2]);
+            a[3] = fmaf(p[3], s1, a[3]);
+          }
+        }
+      }
+    return;
+  }
+#endif
 #pragma unroll
   for (int m = 0; m < M; ++m)
 #pragma unroll
@@ -78,7 +112,10 @@ struct Ring {
   template <typename Sum>
   __device__ __forceinline__ void run(int KG, int, int lane, int t, int jh, const uint4* blk, const __nv_bfloat16* x0,
                                       const __nv_bfloat16* x1, bool v0, bool v1, Sum sum) {
-    constexpr int D = 2;
+#ifndef TF_NVFP4_RING_D
+#define TF_NVFP4_RING_D 2
+#endif
+    constexpr int D = TF_NVFP4_RING_D;  // stages in flight: the sums and their k order do not depend on it
     Stage<M, Word> st[D];
 #pragma unroll
     for (int d = 0; d < D; ++d)
@@ -160,12 +197,13 @@ struct Ring {
 #endif
 
 // One unit of the decode form: a warp's 32 columns of item `unit / NB` over all K, then the epilogue.
-template <int M, int EPI, int WARPS>
+template <int M, int EPI, int WARPS, bool NATIVE = false>
 __device__ __forceinline__ void unit_full(int unit, int lane, int gq, int t, int wi,
                                           const __nv_bfloat16* __restrict__ X, int x_stride, int slots,
                                           const uint4* __restrict__ W, const float* __restrict__ scale, int KG, int NB,
                                           const int* __restrict__ items, const int* __restrict__ members,
-                                          void* __restrict__ out, int N, float limit, int skip, float limit2 = 0.f) {
+                                          void* __restrict__ out, int N, float limit, int skip,
+                                          float limit2 = 0.f) {
   TF_RING_STORAGE Ring<M, WARPS, uint4> ring;
   const int it = unit / NB, cb = unit - it * NB;
   const int e = __ldg(items + 3 * it), first = __ldg(items + 3 * it + 1), cnt = __ldg(items + 3 * it + 2);
@@ -183,7 +221,7 @@ __device__ __forceinline__ void unit_full(int unit, int lane, int gq, int t, int
     for (int m = 0; m < M; ++m)
 #pragma unroll
       for (int j = 0; j < NTW; ++j) acc[m][0][j][0] = acc[m][0][j][1] = acc[m][0][j][2] = acc[m][0][j][3] = 0.f;
-    ring.run(KG, wi, lane, t, 0, blk, x0, x1, v0, v1, [&](const Stage<M>& st) { compute_stage<M>(acc, st, v1); });
+    ring.run(KG, wi, lane, t, 0, blk, x0, x1, v0, v1, [&](const Stage<M>& st) { compute_stage<M, NATIVE>(acc, st, v1); });
 #pragma unroll
     for (int m = 0; m < M; ++m) {
       const float g = __ldg(scale + e * M + m);
@@ -232,8 +270,40 @@ template <int M>
 using Half = Stage<M, uint2>;
 
 // compute_stage's sums for tiles j = 2jh + jj: scale word 2h + jh, byte pair jj * 16.
-template <int M>
+template <int M, bool NATIVE = false>
 __device__ __forceinline__ void compute_half(float (&acc)[M][2][4], const Half<M>& st, bool hi, int jh) {
+#if TF_FP_NATIVE
+  if constexpr (NATIVE) {
+#pragma unroll
+    for (int m = 0; m < M; ++m)
+#pragma unroll
+      for (int jj = 0; jj < 2; ++jj) {
+        const uint32_t word = jj ? st.w[m].y : st.w[m].x;
+        const uint32_t lo = word & 0x0F0F0F0Fu, hi_n = (word >> 4) & 0x0F0F0F0Fu;
+        const uint32_t x = lo | (lo >> 12), y = hi_n | (hi_n >> 12);
+        const int sh = jj * 16;
+        float(&a)[4] = acc[m][jj];
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          const uint32_t b0 = tf_common::e2m1x2(h ? x >> 8 : x);
+          const uint32_t b1 = tf_common::e2m1x2(h ? y >> 8 : y);
+          float p[4] = {0.f, 0.f, 0.f, 0.f};
+          mma(p, st.xa[h].x, st.xb[h].x, st.xa[h].y, st.xb[h].y, b0, b1);
+          const uint32_t sw = h == 0 ? (jh ? st.s[m].y : st.s[m].x) : (jh ? st.s[m].w : st.s[m].z);
+          const uint32_t sp = tf_common::e4m3x2(sw >> sh);
+          const float s0 = __uint_as_float((sp & 0xFFFFu) << 16);
+          const float s1 = __uint_as_float(sp & 0xFFFF0000u);
+          a[0] = fmaf(p[0], s0, a[0]);
+          a[1] = fmaf(p[1], s1, a[1]);
+          if (hi) {
+            a[2] = fmaf(p[2], s0, a[2]);
+            a[3] = fmaf(p[3], s1, a[3]);
+          }
+        }
+      }
+    return;
+  }
+#endif
 #pragma unroll
   for (int m = 0; m < M; ++m)
 #pragma unroll
@@ -261,7 +331,7 @@ __device__ __forceinline__ void compute_half(float (&acc)[M][2][4], const Half<M
 // experts.cuh's epilogue on a half unit's two n8 tiles.
 template <int EPI, int M>
 __device__ __forceinline__ void epilogue_half(const float (&acc)[M][2][4], void* out, int N, int col0, int pr0, int pr1,
-                                              bool v0, bool v1, float limit) {
+                                              bool v0, bool v1, float limit, float limit2 = 0.f) {
 #pragma unroll
   for (int h = 0; h < 2; ++h) {
     if (!(h ? v1 : v0)) continue;
@@ -280,6 +350,14 @@ __device__ __forceinline__ void epilogue_half(const float (&acc)[M][2][4], void*
         } else if constexpr (EPI == 2) {
           o0 = swiglu(a0, acc[M - 1][j][2 * h], limit);
           o1 = swiglu(a1, acc[M - 1][j][2 * h + 1], limit);
+        } else if constexpr (EPI == 4) {  // experts.cuh's epilogue 4, as written there
+          if (limit2 < 0.f) {
+            o0 = softcap_swiglu(bf(a0), bf(acc[M - 1][j][2 * h]), limit, -limit2);
+            o1 = softcap_swiglu(bf(a1), bf(acc[M - 1][j][2 * h + 1]), limit, -limit2);
+          } else {
+            o0 = softcap_swiglu(a0, acc[M - 1][j][2 * h], limit, limit2);
+            o1 = softcap_swiglu(a1, acc[M - 1][j][2 * h + 1], limit, limit2);
+          }
         } else {
           o0 = a0;
           o1 = a1;
@@ -292,12 +370,26 @@ __device__ __forceinline__ void epilogue_half(const float (&acc)[M][2][4], void*
 }
 
 // The decode form with two warps a unit (16 columns each): the same sums, twice the warps for few items.
+template <int M, int EPI, int WARPS, bool NATIVE = false>
+__device__ __forceinline__ void half_body(const __nv_bfloat16* __restrict__ X, int x_stride, int slots, const uint4* __restrict__ W,
+                                          const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items,
+                                          const int* __restrict__ counts, const int* __restrict__ members,
+                                          void* __restrict__ out, int N, float limit, int skip, float limit2);
+
 template <int M, int EPI, int WARPS>
 __global__ void __launch_bounds__(WARPS * 32)
     nvfp4_expert_half(const __nv_bfloat16* __restrict__ X, int x_stride, int slots, const uint4* __restrict__ W,
                       const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items,
                       const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out, int N,
                       float limit, int skip) {
+  half_body<M, EPI, WARPS>(X, x_stride, slots, W, scale, KG, NB, items, counts, members, out, N, limit, skip, 0.f);
+}
+
+template <int M, int EPI, int WARPS, bool NATIVE>
+__device__ __forceinline__ void half_body(const __nv_bfloat16* __restrict__ X, int x_stride, int slots, const uint4* __restrict__ W,
+                                          const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items,
+                                          const int* __restrict__ counts, const int* __restrict__ members,
+                                          void* __restrict__ out, int N, float limit, int skip, float limit2) {
   TF_RING_STORAGE Ring<M, WARPS, uint2> ring;
   const int lane = threadIdx.x & 31, gq = lane >> 2, t = lane & 3, wi = threadIdx.x >> 5;
   const int units = __ldg(counts) * NB * 2;
@@ -318,7 +410,7 @@ __global__ void __launch_bounds__(WARPS * 32)
       for (int m = 0; m < M; ++m)
 #pragma unroll
         for (int j = 0; j < 2; ++j) acc[m][j][0] = acc[m][j][1] = acc[m][j][2] = acc[m][j][3] = 0.f;
-      ring.run(KG, wi, lane, t, jh, blk, x0, x1, v0, v1, [&](const Half<M>& st) { compute_half<M>(acc, st, v1, jh); });
+      ring.run(KG, wi, lane, t, jh, blk, x0, x1, v0, v1, [&](const Half<M>& st) { compute_half<M, NATIVE>(acc, st, v1, jh); });
 #pragma unroll
       for (int m = 0; m < M; ++m) {
         const float g = __ldg(scale + e * M + m);
@@ -327,7 +419,7 @@ __global__ void __launch_bounds__(WARPS * 32)
 #pragma unroll
           for (int q = 0; q < 4; ++q) acc[m][j][q] *= g;
       }
-      epilogue_half<EPI, M>(acc, out, N, cb * COLS + 16 * jh + 2 * t, pr0, pr1, v0, v1, limit);
+      epilogue_half<EPI, M>(acc, out, N, cb * COLS + 16 * jh + 2 * t, pr0, pr1, v0, v1, limit, limit2);
     }
   }
 }
@@ -358,13 +450,11 @@ using tf_common::mul2;
 __device__ __forceinline__ void mma_z(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) { qmm_frag::mma0(d, a0, a1, a2, a3, b0, b1); }
 
 // Prompt rows, 64 inputs a stage, NT row tiles a warp. FACT: the decode form's sums (per-16 mma from zero, then fma).
-template <int M, int EPI, int RT, int WM, int WN, int NT, bool FACT = false, bool PAIR = false>
+template <int M, int EPI, int RT, int WM, int WN, int NT, bool FACT = false>
 __device__ __forceinline__ void prompt_tiles(const __nv_bfloat16* __restrict__ X, int x_stride, int slots,
                                              const uint4* __restrict__ W, const float* __restrict__ scale, int KG,
                                              int NB, const int* __restrict__ members, void* __restrict__ out, int N,
-                                             float limit, int cbt, int e, int first, int cnt,
-                                             const __nv_bfloat16* __restrict__ X_b, void* __restrict__ out_b, int split,
-                                             float limit2 = 0.f) {
+                                             float limit, int cbt, int e, int first, int cnt, float limit2 = 0.f) {
   using P = Prompt4<M, RT, WM, WN>;
   constexpr int STAGES = P::STAGES;
   extern __shared__ uint4 sm[];
@@ -379,10 +469,7 @@ __device__ __forceinline__ void prompt_tiles(const __nv_bfloat16* __restrict__ X
     xsrc[i] = nullptr;
     if (q < P::XU && r < cnt) {
       const int p = __ldg(members + first + r);
-      int local = p;
-      const __nv_bfloat16* base = X;
-      if constexpr (PAIR) if (p >= split) { local -= split; base = X_b; }
-      xsrc[i] = base + (size_t)(slots ? local / slots : local) * x_stride + 8 * c;
+      xsrc[i] = X + (size_t)(slots ? p / slots : p) * x_stride + 8 * c;
     }
   }
   const uint4* wsrc = W + ((size_t)e * NB + cbt * WN) * (size_t)KG * P::WB;
@@ -499,28 +586,17 @@ __device__ __forceinline__ void prompt_tiles(const __nv_bfloat16* __restrict__ X
       const int m0 = base + 16 * r + gq, m1 = m0 + 8;
       const bool v0 = m0 < cnt, v1 = m1 < cnt;
       const int p0 = v0 ? __ldg(members + first + m0) : 0, p1 = v1 ? __ldg(members + first + m1) : 0;
-      if constexpr (PAIR) {
-        int q0 = p0, q1 = p1;
-        void* o0 = out;
-        void* o1 = out;
-        if (v0 && q0 >= split) { q0 -= split; o0 = out_b; }
-        if (v1 && q1 >= split) { q1 -= split; o1 = out_b; }
-        epilogue<EPI, M, TA>(acc, r, o0, N, cb * COLS + 2 * t, q0, q1, v0, false, limit, limit2);
-        epilogue<EPI, M, TA>(acc, r, o1, N, cb * COLS + 2 * t, q0, q1, false, v1, limit, limit2);
-      } else {
-        epilogue<EPI, M, TA>(acc, r, out, N, cb * COLS + 2 * t, p0, p1, v0, v1, limit, limit2);
-      }
+      epilogue<EPI, M, TA>(acc, r, out, N, cb * COLS + 2 * t, p0, p1, v0, v1, limit, limit2);
     }
   }
 }
 
-template <int M, int EPI, int RT, int WM, int WN, bool FACT = false, bool PAIR = false>
+template <int M, int EPI, int RT, int WM, int WN, bool FACT = false>
 __device__ __forceinline__ void prompt_body(const __nv_bfloat16* __restrict__ X, int x_stride, int slots,
                                             const uint4* __restrict__ W, const float* __restrict__ scale, int KG,
                                             int NB, const int* __restrict__ items, const int* __restrict__ counts,
                                             const int* __restrict__ members, void* __restrict__ out, int N,
-                                            float limit, int skip, const __nv_bfloat16* __restrict__ X_b,
-                                            void* __restrict__ out_b, int split, float limit2 = 0.f) {
+                                            float limit, int skip, float limit2 = 0.f) {
   static_assert(RT == 4, "the dispatch below spells out 0 .. 4 row tiles");
   const int nbt = (NB + WN - 1) / WN, it = blockIdx.x / nbt, cbt = blockIdx.x - it * nbt;
   if (it >= __ldg(counts)) return;
@@ -528,7 +604,8 @@ __device__ __forceinline__ void prompt_body(const __nv_bfloat16* __restrict__ X,
   if (e == skip) return;  // an expert the family computes itself, left alone as the decode form does
   const int nt = max(0, min(RT, (cnt - 16 * RT * ((threadIdx.x >> 5) / WN) + 15) >> 4));
 #define TF_TILES(NT) \
-  prompt_tiles<M, EPI, RT, WM, WN, NT, FACT, PAIR>(X, x_stride, slots, W, scale, KG, NB, members, out, N, limit, cbt, e, first, cnt, X_b, out_b, split, limit2)
+  prompt_tiles<M, EPI, RT, WM, WN, NT, FACT>(X, x_stride, slots, W, scale, KG, NB, members, out, N, limit, cbt, e, \
+                                             first, cnt, limit2)
   switch (nt) {
     case 4: TF_TILES(4); break;
     case 3: TF_TILES(3); break;
@@ -558,6 +635,328 @@ template __global__ void nvfp4_expert_kernel<2, 2, 1>(const __nv_bfloat16* __res
 template __global__ void nvfp4_expert_kernel<1, 0, 1>(const __nv_bfloat16* __restrict__, int, int, const uint4* __restrict__, const float* __restrict__, int, int, const int* __restrict__, const int* __restrict__, const int* __restrict__, void* __restrict__, int, float, int);
 template __global__ void nvfp4_expert_kernel<1, 3, 1>(const __nv_bfloat16* __restrict__, int, int, const uint4* __restrict__, const float* __restrict__, int, int, const int* __restrict__, const int* __restrict__, const int* __restrict__, void* __restrict__, int, float, int);
 template __global__ void nvfp4_expert_kernel<1, 1, 1>(const __nv_bfloat16* __restrict__, int, int, const uint4* __restrict__, const float* __restrict__, int, int, const int* __restrict__, const int* __restrict__, const int* __restrict__, void* __restrict__, int, float, int);
+// Extract 4 consecutive FP4 nibbles [4t..4t+3] (half=0) or [16+4t..16+4t+3] (half=1) from fp4pair's word order.
+__device__ __forceinline__ uint32_t unpack_k4(uint32_t w, int half) {
+  const uint32_t v = half ? (w >> 8) : w;
+  return (v & 0x000Fu) | ((v >> 12) & 0x00F0u) | ((v << 4) & 0x0F00u) | ((v >> 8) & 0xF000u);
+}
+
+// Pre-quantized FP4 prompt tile: 64 rows x 64 inputs (2 uint4 of codes + 1 uint32 of scales per row), STAGES=4 in 46 KiB.
+template <int M, int RT, int WM, int WN>
+struct Prompt4Q {
+  static constexpr int THREADS = WM * WN * 32, BM = 16 * RT * WM, XC = 2, SG = 2, WB = M * BLOCK4;
+  static constexpr int XU = BM * XC, XSU = BM / 4, WU = WN * SG * WB, SU = XU + XSU + WU;
+  static constexpr int XPT = (XU + THREADS - 1) / THREADS;
+  static constexpr int STAGES = SU * 16 * 4 <= 49152 ? 4 : SU * 16 * 3 <= 49152 ? 3 : 2;
+};
+
+// RIO (TF_INKLING2_PROMPT_MOE_V2): 1 reads the input rows at their plan rank (first + r) rather than at the member's
+// slot, 2 writes the quantized output rows at their plan rank. Every row's arithmetic is unchanged; only addresses move.
+template <int M, int EPI, int RT, int WM, int WN, int NT, bool QUANT_OUT = false, int RIO = 0>
+__device__ __forceinline__ void prompt_tiles_tc_q(const uint8_t* __restrict__ xc, const uint8_t* __restrict__ xsc,
+                                                  int x_stride, int slots, const uint4* __restrict__ W,
+                                                  const float* __restrict__ scale, int KG, int NB,
+                                                  const int* __restrict__ members, void* __restrict__ out, int N,
+                                                  float limit, int cbt, int e, int first, int cnt, float limit2 = 0.f,
+                                                  uint8_t* __restrict__ out_sc = nullptr) {
+  using P = Prompt4Q<M, RT, WM, WN>;
+  constexpr int STAGES = P::STAGES;
+  extern __shared__ uint4 sm[];
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wm = warp / WN, wn = warp - wm * WN;
+  const int t = lane & 31 & 3, gq = lane >> 2, cb = cbt * WN + wn, cbs = min(WN, NB - cbt * WN);
+  const int c_stride = x_stride >> 1;   // bytes per row of FP4 codes (K / 2)
+  const int s_stride = x_stride >> 4;   // bytes per row of UE4M3 scales (K / 16)
+  const uint8_t* xsrc[P::XPT];
+  int xdst[P::XPT];
+#pragma unroll
+  for (int i = 0; i < P::XPT; ++i) {
+    const int q = tid + i * P::THREADS, r = q / P::XC, c = q - r * P::XC;
+    xdst[i] = r * P::XC + c;
+    xsrc[i] = nullptr;
+    if (q < P::XU && r < cnt) {
+      const int p = RIO == 1 ? first + r : __ldg(members + first + r);
+      xsrc[i] = xc + (size_t)(slots ? p / slots : p) * c_stride + 16 * c;
+    }
+  }
+  const uint8_t* ssrc = nullptr;
+  if (tid < P::BM && tid < cnt) {
+    const int p = RIO == 1 ? first + tid : __ldg(members + first + tid);
+    ssrc = xsc + (size_t)(slots ? p / slots : p) * s_stride;
+  }
+  const uint4* wsrc = W + ((size_t)e * NB + cbt * WN) * (size_t)KG * P::WB;
+  auto stage = [&](int s, int g0) {
+    uint4* xcs = sm + s * P::SU;
+    uint32_t* xss = reinterpret_cast<uint32_t*>(xcs + P::XU);
+    uint4* ws = xcs + P::XU + P::XSU;
+#pragma unroll
+    for (int i = 0; i < P::XPT; ++i)
+      if (xsrc[i]) cp16(xcs + xdst[i], xsrc[i] + (size_t)g0 * 16);
+    if (tid < P::BM)
+      xss[tid] = ssrc ? *reinterpret_cast<const uint32_t*>(ssrc + (size_t)g0 * 2) : 0u;
+    for (int q = tid; q < cbs * P::SG * P::WB; q += P::THREADS) {
+      const int j = q / (P::SG * P::WB), o = q - j * P::SG * P::WB;
+      cp16(ws + q, wsrc + ((size_t)j * KG + g0) * P::WB + o);
+    }
+  };
+  constexpr int TA = NT > 0 ? NT : 1;
+  const int base = 16 * RT * wm;
+  const bool active = NT > 0 && cb < NB;
+  float acc[M][TA][NTW][4];
+#pragma unroll
+  for (int m = 0; m < M; ++m)
+#pragma unroll
+    for (int r = 0; r < NT; ++r)
+#pragma unroll
+      for (int j = 0; j < NTW; ++j) acc[m][r][j][0] = acc[m][r][j][1] = acc[m][r][j][2] = acc[m][r][j][3] = 0.f;
+  const int steps = KG >> 1;
+#pragma unroll
+  for (int s = 0; s < STAGES - 1; ++s) {
+    if (s < steps) stage(s, s * P::SG);
+    cp_commit();
+  }
+  const int t_lo = (t & 1) * 2, t_hi = t_lo + 1, thalf = t >> 1;
+  for (int k = 0; k < steps; ++k) {
+    cp_wait<STAGES - 2>();
+    __syncthreads();
+    if (k + STAGES - 1 < steps) stage((k + STAGES - 1) % STAGES, (k + STAGES - 1) * P::SG);
+    cp_commit();
+    if (!active) continue;
+    const uint4* xcs = sm + (k % STAGES) * P::SU;
+    const uint32_t* xss = reinterpret_cast<const uint32_t*>(xcs + P::XU);
+    const uint4* ws0 = xcs + P::XU + P::XSU + (wn * P::SG) * P::WB;
+    const uint4* ws1 = ws0 + P::WB;
+    uint32_t a[TA][4], sa[TA];
+#pragma unroll
+    for (int r = 0; r < NT; ++r) {
+      const int r0 = base + 16 * r;
+      const uint32_t* p0 = reinterpret_cast<const uint32_t*>(xcs + (r0 + gq) * P::XC);
+      const uint32_t* p1 = reinterpret_cast<const uint32_t*>(xcs + (r0 + gq + 8) * P::XC);
+      a[r][0] = p0[t];
+      a[r][1] = p1[t];
+      a[r][2] = p0[4 + t];
+      a[r][3] = p1[4 + t];
+      sa[r] = (t & 1) ? xss[r0 + gq + 8] : xss[r0 + gq];
+    }
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+      const uint4 w0_lo = ws0[m * BLOCK4 + gq * 4 + t_lo];
+      const uint4 w0_hi = ws0[m * BLOCK4 + gq * 4 + t_hi];
+      const uint4 w1_lo = ws1[m * BLOCK4 + gq * 4 + t_lo];
+      const uint4 w1_hi = ws1[m * BLOCK4 + gq * 4 + t_hi];
+      const uint2 sc0_0 = reinterpret_cast<const uint2*>(ws0 + m * BLOCK4 + 32)[(gq >> 1) * 2 + 0];
+      const uint2 sc0_1 = reinterpret_cast<const uint2*>(ws0 + m * BLOCK4 + 32)[(gq >> 1) * 2 + 1];
+      const uint2 sc1_0 = reinterpret_cast<const uint2*>(ws1 + m * BLOCK4 + 32)[(gq >> 1) * 2 + 0];
+      const uint2 sc1_1 = reinterpret_cast<const uint2*>(ws1 + m * BLOCK4 + 32)[(gq >> 1) * 2 + 1];
+#pragma unroll
+      for (int j = 0; j < NTW; ++j) {
+        const uint32_t b0 = unpack_k4(comp(w0_lo, j), thalf) | (unpack_k4(comp(w0_hi, j), thalf) << 16);
+        const uint32_t b1 = unpack_k4(comp(w1_lo, j), thalf) | (unpack_k4(comp(w1_hi, j), thalf) << 16);
+        const int sh = (2 * (j & 1) + (gq & 1)) * 8;
+        const uint32_t u00 = ((j < 2 ? sc0_0.x : sc0_0.y) >> sh) & 0xFFu;
+        const uint32_t u01 = ((j < 2 ? sc0_1.x : sc0_1.y) >> sh) & 0xFFu;
+        const uint32_t u10 = ((j < 2 ? sc1_0.x : sc1_0.y) >> sh) & 0xFFu;
+        const uint32_t u11 = ((j < 2 ? sc1_1.x : sc1_1.y) >> sh) & 0xFFu;
+        const uint32_t sb = u00 | (u01 << 8) | (u10 << 16) | (u11 << 24);
+#pragma unroll
+        for (int r = 0; r < NT; ++r) mma4::mma_fp4(acc[m][r][j], a[r], b0, b1, sa[r], sb);
+      }
+    }
+  }
+  if (!active) return;
+  if constexpr (NT > 0) {
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+      const float g = __ldg(scale + e * M + m);
+#pragma unroll
+      for (int r = 0; r < NT; ++r)
+#pragma unroll
+        for (int j = 0; j < NTW; ++j)
+#pragma unroll
+          for (int q = 0; q < 4; ++q) acc[m][r][j][q] *= g;
+    }
+#pragma unroll
+    for (int r = 0; r < NT; ++r) {
+      const int m0 = base + 16 * r + gq, m1 = m0 + 8;
+      const bool v0 = m0 < cnt, v1 = m1 < cnt;
+      const int p0 = v0 ? __ldg(members + first + m0) : 0, p1 = v1 ? __ldg(members + first + m1) : 0;
+      if constexpr (QUANT_OUT && EPI == 4 && M == 2) {
+        const int kb = N >> 4;
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          const bool live_h = h ? v1 : v0;
+          const int row = RIO == 2 ? first + (h ? m1 : m0) : (h ? p1 : p0);
+          float vf[4][2];
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            const float a0 = acc[0][r][j][2 * h], a1 = acc[0][r][j][2 * h + 1];
+            const float u0 = acc[1][r][j][2 * h], u1 = acc[1][r][j][2 * h + 1];
+            float o0, o1;
+            if (limit2 < 0.f) {
+              o0 = softcap_swiglu(bf(a0), bf(u0), limit, -limit2);
+              o1 = softcap_swiglu(bf(a1), bf(u1), limit, -limit2);
+            } else {
+              o0 = softcap_swiglu(a0, u0, limit, limit2);
+              o1 = softcap_swiglu(a1, u1, limit, limit2);
+            }
+            vf[j][0] = bf(o0);
+            vf[j][1] = bf(o1);
+          }
+#pragma unroll
+          for (int b = 0; b < 2; ++b) {
+            const int j0 = 2 * b, j1 = 2 * b + 1;
+            float amax = fmaxf(fmaxf(fabsf(vf[j0][0]), fabsf(vf[j0][1])), fmaxf(fabsf(vf[j1][0]), fabsf(vf[j1][1])));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+            const nvfp4q::Scale sc = nvfp4q::block_scale(amax, 1.0f);
+            const uint32_t b0 = nvfp4q::e2m1(vf[j0][0] * sc.mul) | (nvfp4q::e2m1(vf[j0][1] * sc.mul) << 4);
+            const uint32_t b1 = nvfp4q::e2m1(vf[j1][0] * sc.mul) | (nvfp4q::e2m1(vf[j1][1] * sc.mul) << 4);
+            const uint32_t w0 = __shfl_sync(0xffffffffu, b0, gq * 4 + 0) |
+                                (__shfl_sync(0xffffffffu, b0, gq * 4 + 1) << 8) |
+                                (__shfl_sync(0xffffffffu, b0, gq * 4 + 2) << 16) |
+                                (__shfl_sync(0xffffffffu, b0, gq * 4 + 3) << 24);
+            const uint32_t w1 = __shfl_sync(0xffffffffu, b1, gq * 4 + 0) |
+                                (__shfl_sync(0xffffffffu, b1, gq * 4 + 1) << 8) |
+                                (__shfl_sync(0xffffffffu, b1, gq * 4 + 2) << 16) |
+                                (__shfl_sync(0xffffffffu, b1, gq * 4 + 3) << 24);
+            if (live_h && t == 0) {
+              const int blk = cb * 2 + b;
+              *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(out) + static_cast<size_t>(row) * (N >> 1) +
+                                        blk * 8) = make_uint2(w0, w1);
+              out_sc[static_cast<size_t>(row) * kb + blk] = static_cast<uint8_t>(sc.sf8);
+            }
+          }
+        }
+      } else {
+        epilogue<EPI, M, TA>(acc, r, out, N, cb * COLS + 2 * t, p0, p1, v0, v1, limit, limit2);
+      }
+    }
+  }
+}
+
+template <int M, int EPI, int RT, int WM, int WN, bool QUANT_OUT = false, int RIO = 0>
+__device__ __forceinline__ void prompt_body_tc_q(const uint8_t* __restrict__ xc, const uint8_t* __restrict__ xsc,
+                                                 int x_stride, int slots, const uint4* __restrict__ W,
+                                                 const float* __restrict__ scale, int KG, int NB,
+                                                 const int* __restrict__ items, const int* __restrict__ counts,
+                                                 const int* __restrict__ members, void* __restrict__ out, int N,
+                                                 float limit, int skip, float limit2 = 0.f,
+                                                 uint8_t* __restrict__ out_sc = nullptr) {
+  static_assert(RT == 4, "the dispatch below spells out 0 .. 4 row tiles");
+  const int nbt = (NB + WN - 1) / WN, it = blockIdx.x / nbt, cbt = blockIdx.x - it * nbt;
+  if (it >= __ldg(counts)) return;
+  const int e = __ldg(items + 3 * it), first = __ldg(items + 3 * it + 1), cnt = __ldg(items + 3 * it + 2);
+  if (e == skip) return;
+  const int nt = max(0, min(RT, (cnt - 16 * RT * ((threadIdx.x >> 5) / WN) + 15) >> 4));
+#define TF_TILES_TCQ(NT) \
+  prompt_tiles_tc_q<M, EPI, RT, WM, WN, NT, QUANT_OUT, RIO>(xc, xsc, x_stride, slots, W, scale, KG, NB, members, out, N, \
+                                                       limit, cbt, e, first, cnt, limit2, out_sc)
+  switch (nt) {
+    case 4: TF_TILES_TCQ(4); break;
+    case 3: TF_TILES_TCQ(3); break;
+    case 2: TF_TILES_TCQ(2); break;
+    case 1: TF_TILES_TCQ(1); break;
+    default: TF_TILES_TCQ(0);
+  }
+#undef TF_TILES_TCQ
+}
+
+// TF_INKLING2_PROMPT_MOE_V2's items of up to 128 pairs: the gate-up walks an item as two 64-row halves (each the
+// RT=4 tiles above, bit for bit); the down holds RT=8 row tiles a warp (every row's MMA chain unchanged).
+template <int M, int EPI, int WN, bool QUANT_OUT, int RIO>
+__device__ __forceinline__ void prompt_body_tc_q_halves(const uint8_t* __restrict__ xc, const uint8_t* __restrict__ xsc,
+                                                        int x_stride, int slots, const uint4* __restrict__ W,
+                                                        const float* __restrict__ scale, int KG, int NB,
+                                                        const int* __restrict__ items, const int* __restrict__ counts,
+                                                        const int* __restrict__ members, void* __restrict__ out, int N,
+                                                        float limit, int skip, float limit2, uint8_t* __restrict__ out_sc) {
+  const int nbt = (NB + WN - 1) / WN, it = blockIdx.x / nbt, cbt = blockIdx.x - it * nbt;
+  if (it >= __ldg(counts)) return;
+  const int e = __ldg(items + 3 * it), first = __ldg(items + 3 * it + 1), cnt = __ldg(items + 3 * it + 2);
+  if (e == skip) return;
+  for (int h = 0; h < 2; ++h) {
+    const int f = first + 64 * h, c = min(64, cnt - 64 * h);
+    if (c <= 0) break;
+    if (h) __syncthreads();  // the first half's last stage read before the second's prologue overwrites it
+    const int nt = max(0, min(4, (c + 15) >> 4));
+#define TF_TILES_H(NT)                                                                                              \
+  prompt_tiles_tc_q<M, EPI, 4, 1, WN, NT, QUANT_OUT, RIO>(xc, xsc, x_stride, slots, W, scale, KG, NB, members, out, N, \
+                                                          limit, cbt, e, f, c, limit2, out_sc)
+    switch (nt) {
+      case 4: TF_TILES_H(4); break;
+      case 3: TF_TILES_H(3); break;
+      case 2: TF_TILES_H(2); break;
+      default: TF_TILES_H(1);
+    }
+#undef TF_TILES_H
+  }
+}
+
+template <int M, int EPI, int WN, int RIO>
+__device__ __forceinline__ void prompt_body_tc_q8(const uint8_t* __restrict__ xc, const uint8_t* __restrict__ xsc,
+                                                  int x_stride, int slots, const uint4* __restrict__ W,
+                                                  const float* __restrict__ scale, int KG, int NB,
+                                                  const int* __restrict__ items, const int* __restrict__ counts,
+                                                  const int* __restrict__ members, void* __restrict__ out, int N,
+                                                  float limit, int skip) {
+  const int nbt = (NB + WN - 1) / WN, it = blockIdx.x / nbt, cbt = blockIdx.x - it * nbt;
+  if (it >= __ldg(counts)) return;
+  const int e = __ldg(items + 3 * it), first = __ldg(items + 3 * it + 1), cnt = __ldg(items + 3 * it + 2);
+  if (e == skip) return;
+  const int nt = max(0, min(8, (cnt + 15) >> 4));
+#define TF_TILES_8(NT)                                                                                          \
+  prompt_tiles_tc_q<M, EPI, 8, 1, WN, NT, false, RIO>(xc, xsc, x_stride, slots, W, scale, KG, NB, members, out, N, \
+                                                      limit, cbt, e, first, cnt)
+  switch (nt) {
+    case 8: TF_TILES_8(8); break;
+    case 7: TF_TILES_8(7); break;
+    case 6: TF_TILES_8(6); break;
+    case 5: TF_TILES_8(5); break;
+    case 4: TF_TILES_8(4); break;
+    case 3: TF_TILES_8(3); break;
+    case 2: TF_TILES_8(2); break;
+    default: TF_TILES_8(1);
+  }
+#undef TF_TILES_8
+}
+
+#include "nvfp4_moe_v3.cuh"
+
+}  // namespace tf_nvfp4_experts
+
+// Pre-quantize BF16 rows [M, K] into NVFP4 codes [M, K/2] and UE4M3 scales [M, K/16] (one thread per 16-value block).
+extern "C" __global__ void __launch_bounds__(256)
+    tf_nvfp4_quant_x(const __nv_bfloat16* __restrict__ X, int x_stride, int M, int K, uint8_t* __restrict__ codes,
+                     uint8_t* __restrict__ scales) {
+  const long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int kb = K >> 4;
+  if (idx >= static_cast<long long>(M) * kb) return;
+  const int row = static_cast<int>(idx / kb), blk = static_cast<int>(idx % kb);
+  const __nv_bfloat16* src = X + static_cast<size_t>(row) * x_stride + blk * 16;
+  const uint4 v0 = *reinterpret_cast<const uint4*>(src);
+  const uint4 v1 = *reinterpret_cast<const uint4*>(src + 8);
+  const __nv_bfloat162* p0 = reinterpret_cast<const __nv_bfloat162*>(&v0);
+  const __nv_bfloat162* p1 = reinterpret_cast<const __nv_bfloat162*>(&v1);
+  float f[16];
+  float amax = 0.f;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float2 a = __bfloat1622float2(p0[i]);
+    const float2 b = __bfloat1622float2(p1[i]);
+    f[2 * i] = a.x;
+    f[2 * i + 1] = a.y;
+    f[8 + 2 * i] = b.x;
+    f[8 + 2 * i + 1] = b.y;
+    amax = fmaxf(amax, fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(b.x), fabsf(b.y))));
+  }
+  const nvfp4q::Scale sc = nvfp4q::block_scale(amax, 1.0f);
+  uint32_t w0 = 0u, w1 = 0u;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    w0 |= nvfp4q::e2m1(f[i] * sc.mul) << (4 * i);
+    w1 |= nvfp4q::e2m1(f[8 + i] * sc.mul) << (4 * i);
+  }
+  *reinterpret_cast<uint2*>(codes + static_cast<size_t>(row) * (K >> 1) + blk * 8) = make_uint2(w0, w1);
+  scales[static_cast<size_t>(row) * kb + blk] = static_cast<uint8_t>(sc.sf8);
 }
 
 // The prompt form's entries, 4 row tiles a warp in one row of WN warps: relu^2 up, SwiGLU gate-up, bf16 sums down.
@@ -567,24 +966,11 @@ template __global__ void nvfp4_expert_kernel<1, 1, 1>(const __nv_bfloat16* __res
       const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items, const int* __restrict__ counts, \
       const int* __restrict__ members, void* __restrict__ out, int N, float limit, int skip) {                       \
     tf_nvfp4_experts::prompt_body<M, EPI, 4, 1, WN>(X, x_stride, slots, W, scale, KG, NB, items, counts, members,    \
-                                                    out, N, limit, skip, nullptr, nullptr, 0);                       \
+                                                    out, N, limit, skip);                                            \
   }
 TF_NVFP4_PROMPT(tf_nvfp4_prompt_relu2, 1, 1, 8)
 TF_NVFP4_PROMPT(tf_nvfp4_prompt_swiglu, 2, 2, 4)
 TF_NVFP4_PROMPT(tf_nvfp4_prompt_down, 1, 3, 8)
-
-// Paired prompt chunks: global member IDs select either allocation, with each pair's arithmetic unchanged.
-#define TF_NVFP4_PAIR_PROMPT(NAME, M, EPI, WN)                                                                       \
-  extern "C" __global__ void __launch_bounds__(2 * WN * 32) NAME(                                                    \
-      const __nv_bfloat16* __restrict__ X, int x_stride, int slots, const uint4* __restrict__ W,                     \
-      const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items, const int* __restrict__ counts, \
-      const int* __restrict__ members, void* __restrict__ out, int N, float limit, int skip,                         \
-      const __nv_bfloat16* __restrict__ X_b, void* __restrict__ out_b, int split) {                                  \
-    tf_nvfp4_experts::prompt_body<M, EPI, 4, 2, WN, false, true>(X, x_stride, slots, W, scale, KG, NB, items, counts, \
-                                                                 members, out, N, limit, skip, X_b, out_b, split);     \
-  }
-TF_NVFP4_PAIR_PROMPT(tf_nvfp4_pair_prompt_swiglu, 2, 2, 4)
-TF_NVFP4_PAIR_PROMPT(tf_nvfp4_pair_prompt_down, 1, 3, 8)
 
 // The decode form's factored sums on the prompt tiles, bit for bit: SwiGLU gate-up to bf16, down to fp32 slot rows.
 #define TF_NVFP4_FACT(NAME, M, EPI, WN)                                                                                \
@@ -592,9 +978,182 @@ TF_NVFP4_PAIR_PROMPT(tf_nvfp4_pair_prompt_down, 1, 3, 8)
       const __nv_bfloat16* __restrict__ X, int x_stride, int slots, const uint4* __restrict__ W,                     \
       const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items, const int* __restrict__ counts, \
       const int* __restrict__ members, void* __restrict__ out, int N, float limit, int skip) {                       \
-    tf_nvfp4_experts::prompt_body<M, EPI, 4, 1, WN, true, false>(X, x_stride, slots, W, scale, KG, NB, items, counts,  \
-                                                          members, out, N, limit, skip, nullptr, nullptr, 0);              \
+    tf_nvfp4_experts::prompt_body<M, EPI, 4, 1, WN, true>(X, x_stride, slots, W, scale, KG, NB, items, counts,       \
+                                                          members, out, N, limit, skip);                             \
   }
 TF_NVFP4_FACT(tf_nvfp4_fact_swiglu, 2, 2, 4)
 TF_NVFP4_FACT(tf_nvfp4_fact_down_f32, 1, 0, 8)
-#include "nvfp4_experts_softcap.cuh"  // Inkling 2 Mini's soft-capped entries, in this unit
+
+// Soft-capped SwiGLU gate-up (Inkling 2 Mini): the decode units of nvfp4_expert_kernel<2, 2, 4> and the prompt tiles of
+// tf_nvfp4_prompt_swiglu, with experts.cuh's epilogue 4 over the gate's and the up's caps.
+extern "C" __global__ void __launch_bounds__(128)
+    tf_nvfp4_softcap(const __nv_bfloat16* __restrict__ X, int x_stride, int slots, const uint4* __restrict__ W,
+                     const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items,
+                     const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out, int N,
+                     float gate_cap, float up_cap, int skip) {
+  const int lane = threadIdx.x & 31, gq = lane >> 2, t = lane & 3;
+  const int units = __ldg(counts) * NB;
+  for (int unit = blockIdx.x * 4 + (threadIdx.x >> 5); unit < units; unit += gridDim.x * 4)
+    tf_nvfp4_experts::unit_full<2, 4, 4>(unit, lane, gq, t, threadIdx.x >> 5, X, x_stride, slots, W, scale, KG, NB,
+                                         items, members, out, N, gate_cap, skip, up_cap);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+    tf_nvfp4_prompt_softcap(const __nv_bfloat16* __restrict__ X, int x_stride, int slots, const uint4* __restrict__ W,
+                            const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items,
+                            const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out,
+                            int N, float gate_cap, float up_cap, int skip) {
+  tf_nvfp4_experts::prompt_body<2, 4, 4, 1, 4>(X, x_stride, slots, W, scale, KG, NB, items, counts, members, out, N,
+                                               gate_cap, skip, up_cap);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+    tf_nvfp4_prompt_softcap_tc_q(const uint8_t* __restrict__ xc, const uint8_t* __restrict__ xsc, int x_stride,
+                                 int slots, const uint4* __restrict__ W, const float* __restrict__ scale, int KG,
+                                 int NB, const int* __restrict__ items, const int* __restrict__ counts,
+                                 const int* __restrict__ members, void* __restrict__ out, int N, float gate_cap,
+                                 float up_cap, int skip) {
+  tf_nvfp4_experts::prompt_body_tc_q<2, 4, 4, 1, 4>(xc, xsc, x_stride, slots, W, scale, KG, NB, items, counts, members,
+                                                    out, N, gate_cap, skip, up_cap);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+    tf_nvfp4_prompt_softcap_tc_qq(const uint8_t* __restrict__ xc, const uint8_t* __restrict__ xsc, int x_stride,
+                                  int slots, const uint4* __restrict__ W, const float* __restrict__ scale, int KG,
+                                  int NB, const int* __restrict__ items, const int* __restrict__ counts,
+                                  const int* __restrict__ members, void* __restrict__ out_codes,
+                                  uint8_t* __restrict__ out_scales, int N, float gate_cap, float up_cap, int skip) {
+  tf_nvfp4_experts::prompt_body_tc_q<2, 4, 4, 1, 4, true>(xc, xsc, x_stride, slots, W, scale, KG, NB, items, counts,
+                                                          members, out_codes, N, gate_cap, skip, up_cap, out_scales);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+    tf_nvfp4_prompt_down_tc_q(const uint8_t* __restrict__ xc, const uint8_t* __restrict__ xsc, int x_stride, int slots,
+                              const uint4* __restrict__ W, const float* __restrict__ scale, int KG, int NB,
+                              const int* __restrict__ items, const int* __restrict__ counts,
+                              const int* __restrict__ members, void* __restrict__ out, int N, float limit, int skip) {
+  tf_nvfp4_experts::prompt_body_tc_q<1, 3, 4, 1, 8>(xc, xsc, x_stride, slots, W, scale, KG, NB, items, counts, members,
+                                                    out, N, limit, skip);
+}
+
+// TF_INKLING2_PROMPT_MOE_V2: the fused gate-up's quantized activations at their plan rank and the down reading them
+// there (each item's rows contiguous). _v2 on items of 64 pairs; _v2_h and _v2_r8 on items of 128 pairs, the gate-up
+// in two 64-row halves and the down 8 row tiles a warp (4 column warps), so each unpacked weight fragment feeds twice
+// the MMAs. Every row's MMA chain and epilogue are the 64-row tiles' own.
+extern "C" __global__ void __launch_bounds__(128) tf_nvfp4_prompt_softcap_tc_qq_v2(
+    const uint8_t* __restrict__ xc, const uint8_t* __restrict__ xsc, int x_stride, int slots,
+    const uint4* __restrict__ W, const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items,
+    const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out_codes,
+    uint8_t* __restrict__ out_scales, int N, float gate_cap, float up_cap, int skip) {
+  tf_nvfp4_experts::prompt_body_tc_q<2, 4, 4, 1, 4, true, 2>(xc, xsc, x_stride, slots, W, scale, KG, NB, items, counts,
+                                                             members, out_codes, N, gate_cap, skip, up_cap, out_scales);
+}
+
+extern "C" __global__ void __launch_bounds__(256) tf_nvfp4_prompt_down_tc_q_v2(
+    const uint8_t* __restrict__ xc, const uint8_t* __restrict__ xsc, int x_stride, int slots,
+    const uint4* __restrict__ W, const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items,
+    const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out, int N, float limit,
+    int skip) {
+  tf_nvfp4_experts::prompt_body_tc_q<1, 3, 4, 1, 8, false, 1>(xc, xsc, x_stride, slots, W, scale, KG, NB, items, counts,
+                                                              members, out, N, limit, skip);
+}
+
+extern "C" __global__ void __launch_bounds__(128) tf_nvfp4_prompt_softcap_tc_qq_v2_h(
+    const uint8_t* __restrict__ xc, const uint8_t* __restrict__ xsc, int x_stride, int slots,
+    const uint4* __restrict__ W, const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items,
+    const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out_codes,
+    uint8_t* __restrict__ out_scales, int N, float gate_cap, float up_cap, int skip) {
+  tf_nvfp4_experts::prompt_body_tc_q_halves<2, 4, 4, true, 2>(xc, xsc, x_stride, slots, W, scale, KG, NB, items, counts,
+                                                              members, out_codes, N, gate_cap, skip, up_cap, out_scales);
+}
+
+extern "C" __global__ void __launch_bounds__(128) tf_nvfp4_prompt_down_tc_q_v2_r8(
+    const uint8_t* __restrict__ xc, const uint8_t* __restrict__ xsc, int x_stride, int slots,
+    const uint4* __restrict__ W, const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items,
+    const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out, int N, float limit,
+    int skip) {
+  tf_nvfp4_experts::prompt_body_tc_q8<1, 3, 4, 1>(xc, xsc, x_stride, slots, W, scale, KG, NB, items, counts, members, out,
+                                                  N, limit, skip);
+}
+
+// TF_INKLING2_PROMPT_MOE_V3: _v2_h's and _v2_r8's outputs bit for bit, nvfp4_moe_v3.cuh's tiles.
+extern "C" __global__ void __launch_bounds__(128) tf_nvfp4_prompt_softcap_tc_qq_v3_h(
+    const uint8_t* __restrict__ xc, const uint8_t* __restrict__ xsc, int x_stride, int slots,
+    const uint4* __restrict__ W, const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items,
+    const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out_codes,
+    uint8_t* __restrict__ out_scales, int N, float gate_cap, float up_cap, int skip) {
+  tf_nvfp4_experts::prompt_body_v3_halves<2, 4, 4, true, 2, true>(xc, xsc, x_stride, slots, W, scale, KG, NB, items,
+                                                                  counts, members, out_codes, N, gate_cap, skip, up_cap,
+                                                                  out_scales);
+}
+
+extern "C" __global__ void __launch_bounds__(128) tf_nvfp4_prompt_down_tc_q_v3_r8(
+    const uint8_t* __restrict__ xc, const uint8_t* __restrict__ xsc, int x_stride, int slots,
+    const uint4* __restrict__ W, const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items,
+    const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out, int N, float limit,
+    int skip) {
+  tf_nvfp4_experts::prompt_body_v3_8<1, 3, 4, 1, false>(xc, xsc, x_stride, slots, W, scale, KG, NB, items, counts,
+                                                        members, out, N, limit, skip);
+}
+
+// Inkling 2 Mini's decode experts two warps a unit (16 columns each): tf_nvfp4_softcap's and
+// nvfp4_expert_kernel<1, 0, 4>'s outputs bit for bit (each output's MMA tile, scale word and k-ordered fmaf chain).
+extern "C" __global__ void __launch_bounds__(128)
+    tf_nvfp4_softcap_half(const __nv_bfloat16* __restrict__ X, int x_stride, int slots, const uint4* __restrict__ W,
+                          const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items,
+                          const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out, int N,
+                          float gate_cap, float up_cap, int skip) {
+  tf_nvfp4_experts::half_body<2, 4, 4>(X, x_stride, slots, W, scale, KG, NB, items, counts, members, out, N, gate_cap,
+                                       skip, up_cap);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+    tf_nvfp4_down_half(const __nv_bfloat16* __restrict__ X, int x_stride, int slots, const uint4* __restrict__ W,
+                       const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items,
+                       const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out, int N,
+                       float limit, int skip) {
+  tf_nvfp4_experts::half_body<1, 0, 4>(X, x_stride, slots, W, scale, KG, NB, items, counts, members, out, N, limit,
+                                       skip, 0.f);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+    tf_nvfp4_softcap_nat(const __nv_bfloat16* __restrict__ X, int x_stride, int slots, const uint4* __restrict__ W,
+                         const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items,
+                         const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out, int N,
+                         float gate_cap, float up_cap, int skip) {
+  const int lane = threadIdx.x & 31, gq = lane >> 2, t = lane & 3;
+  const int units = __ldg(counts) * NB;
+  for (int unit = blockIdx.x * 4 + (threadIdx.x >> 5); unit < units; unit += gridDim.x * 4)
+    tf_nvfp4_experts::unit_full<2, 4, 4, true>(unit, lane, gq, t, threadIdx.x >> 5, X, x_stride, slots, W, scale, KG,
+                                               NB, items, members, out, N, gate_cap, skip, up_cap);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+    tf_nvfp4_down_f32_nat(const __nv_bfloat16* __restrict__ X, int x_stride, int slots, const uint4* __restrict__ W,
+                          const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items,
+                          const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out,
+                          int N, float limit, int skip) {
+  const int lane = threadIdx.x & 31, gq = lane >> 2, t = lane & 3;
+  const int units = __ldg(counts) * NB;
+  for (int unit = blockIdx.x * 4 + (threadIdx.x >> 5); unit < units; unit += gridDim.x * 4)
+    tf_nvfp4_experts::unit_full<1, 0, 4, true>(unit, lane, gq, t, threadIdx.x >> 5, X, x_stride, slots, W, scale, KG,
+                                               NB, items, members, out, N, limit, skip);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+    tf_nvfp4_softcap_half_nat(const __nv_bfloat16* __restrict__ X, int x_stride, int slots, const uint4* __restrict__ W,
+                              const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items,
+                              const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out,
+                              int N, float gate_cap, float up_cap, int skip) {
+  tf_nvfp4_experts::half_body<2, 4, 4, true>(X, x_stride, slots, W, scale, KG, NB, items, counts, members, out, N,
+                                             gate_cap, skip, up_cap);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+    tf_nvfp4_down_half_nat(const __nv_bfloat16* __restrict__ X, int x_stride, int slots, const uint4* __restrict__ W,
+                           const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items,
+                           const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out,
+                           int N, float limit, int skip) {
+  tf_nvfp4_experts::half_body<1, 0, 4, true>(X, x_stride, slots, W, scale, KG, NB, items, counts, members, out, N,
+                                             limit, skip, 0.f);
+}
