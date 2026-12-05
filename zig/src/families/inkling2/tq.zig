@@ -21,6 +21,8 @@ pub const Group = extern struct {
     n_exp: i32 = 0,
     d_ff: i32 = 0,
     kb: i32 = 2,
+    kb_dn: i32 = 2,
+    _pad: i32 = 0,
 };
 
 pub const LayerArgs = extern struct {

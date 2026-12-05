@@ -6,13 +6,18 @@
 
 #define TQ_MAX_GROUPS 8
 #define TQ1_TILE_B 34
+#define TQ15_TILE_B 50
 #define TQ2_TILE_B 66
 #define TQ_PROMPT_TILE 8
 
+static __host__ __device__ constexpr int tq_tb(const int kb) {
+    return kb == 1 ? TQ1_TILE_B : kb == 15 ? TQ15_TILE_B : TQ2_TILE_B;
+}
+
 struct TqGroup {
-    const uint8_t* w_gate;     // [n_exp][d_ff/16][H/16][tile_b]
-    const uint8_t* w_up;       // [n_exp][d_ff/16][H/16][tile_b]
-    const uint8_t* w_down;     // [n_exp][H/16][d_ff/16][tile_b]
+    const uint8_t* w_gate;     // [n_exp][d_ff/16][H/16][tile_b_gu]
+    const uint8_t* w_up;       // [n_exp][d_ff/16][H/16][tile_b_gu]
+    const uint8_t* w_down;     // [n_exp][H/16][d_ff/16][tile_b_dn]
     const half*    gain_gate;  // [n_exp][d_ff]
     const half*    gain_up;    // [n_exp][d_ff]
     const half*    gain_down;  // [n_exp][H]
@@ -24,7 +29,9 @@ struct TqGroup {
     int            ida;        // first expert index in this group
     int            n_exp;      // number of experts in this group
     int            d_ff;       // intermediate width (multiple of 64)
-    int            kb;         // 1 (34 B/tile) or 2 (66 B/tile)
+    int            kb;         // gate/up: 1 (34 B), 15 (50 B), or 2 (66 B)
+    int            kb_dn;      // down: 1 (34 B), 15 (50 B), or 2 (66 B)
+    int            _pad;
 };
 
 struct TqLayerArgs {
@@ -218,6 +225,30 @@ static __device__ __forceinline__ uint32_t tq1_state(const uint32_t (&ST)[9], co
     return static_cast<uint32_t>(ch >> (b & 31)) & 0x3fffu;
 }
 
+static __device__ __forceinline__ void tq15_tile_st(const uint32_t* tw, const bool odd, uint32_t (&ST)[13]) {
+    uint32_t s0, SB[12];
+    if (odd) {
+        s0 = tw[0] >> 16;
+#pragma unroll
+        for (int k = 0; k < 12; ++k) SB[k] = tw[k + 1];
+    } else {
+        s0 = tw[0] & 0xffffu;
+#pragma unroll
+        for (int k = 0; k < 12; ++k) SB[k] = __funnelshift_r(tw[k], tw[k + 1], 16);
+    }
+    s0 &= 0x3fffu;
+    ST[0] = s0 | (SB[0] << 14);
+#pragma unroll
+    for (int w = 1; w < 12; ++w) ST[w] = (SB[w - 1] >> 18) | (SB[w] << 14);
+    ST[12] = SB[11] >> 18;
+}
+
+static __device__ __forceinline__ uint64_t tq15_row_ch(const uint32_t (&ST)[13], const int r) {
+    const int w = (3 * r) >> 2;
+    const uint64_t ch = static_cast<uint64_t>(ST[w]) | (static_cast<uint64_t>(ST[w + 1]) << 32);
+    return ch >> ((24 * r) & 31);
+}
+
 static __device__ __forceinline__ void tq2_tile_st(const uint32_t* tw, const bool odd, uint32_t& s0, uint32_t (&SB)[16]) {
     if (odd) {
         s0 = tw[0] >> 16;
@@ -241,7 +272,7 @@ static __device__ __forceinline__ void tq_strip_vec_q8(
     const int jb, const int je, const int kb, const int lane,
     float (&acc)[16]
 ) {
-    const int TB = (kb == 1) ? TQ1_TILE_B : TQ2_TILE_B;
+    const int TB = tq_tb(kb);
 #pragma unroll
     for (int r = 0; r < 16; ++r) acc[r] = 0.0f;
 
@@ -278,6 +309,20 @@ static __device__ __forceinline__ void tq_strip_vec_q8(
 #pragma unroll
                     for (int c = 0; c < 16; ++c) {
                         const uint32_t v = tq1_state(ST, r, c) * 34038481u + 76625530u;
+                        ia = tq_dp4a_us(v, xq[c], ia);
+                    }
+                    acc[r] = fmaf(sc, static_cast<float>(ia - z5), acc[r]);
+                }
+            } else if (kb == 15) {
+                uint32_t ST[13];
+                tq15_tile_st(tw, (off & 2) != 0, ST);
+#pragma unroll
+                for (int r = 0; r < 16; ++r) {
+                    const uint64_t ch = tq15_row_ch(ST, r);
+                    int ia = 0;
+#pragma unroll
+                    for (int c = 0; c < 16; ++c) {
+                        const uint32_t v = (static_cast<uint32_t>(ch >> ((3 * c) >> 1)) & 0x3fffu) * 34038481u + 76625530u;
                         ia = tq_dp4a_us(v, xq[c], ia);
                     }
                     acc[r] = fmaf(sc, static_cast<float>(ia - z5), acc[r]);
@@ -346,7 +391,7 @@ __device__ void tq_gu_decode_impl(
     const int L = (((nc + KS - 1) / KS) + 3) & ~3;
     const int jb = min(nc, part * L);
     const int je = min(nc, jb + L);
-    const int TB = (g.kb == 1) ? TQ1_TILE_B : TQ2_TILE_B;
+    const int TB = tq_tb(g.kb);
     const int* xq_row = xq + static_cast<size_t>(t) * a.H;
     const float* xsc_row = xsc + static_cast<size_t>(t) * nc;
     const int* xzs_row = xzs + static_cast<size_t>(t) * nc;
@@ -433,14 +478,15 @@ __device__ void tq_down_decode_impl(
     const int L = (((nc + KS - 1) / KS) + 3) & ~3;
     const int jb = min(nc, part * L);
     const int je = min(nc, jb + L);
-    const int TB = (g.kb == 1) ? TQ1_TILE_B : TQ2_TILE_B;
+    const int kb_dn = g.kb_dn ? g.kb_dn : g.kb;
+    const int TB_dn = tq_tb(kb_dn);
     const int* aq_row = aq + static_cast<size_t>(p) * a.max_d_ff;
     const float* asc_row = asc + static_cast<size_t>(p) * (a.max_d_ff >> 4);
     const int* azs_row = azs + static_cast<size_t>(p) * (a.max_d_ff >> 4);
 
     float acc[16];
-    const uint8_t* Wd = g.w_down + static_cast<size_t>(el) * g.nb_dn + static_cast<size_t>(strip) * nc * TB;
-    tq_strip_vec_q8(Wd, aq_row, asc_row, azs_row, sm[warp], jb, je, g.kb, lane, acc);
+    const uint8_t* Wd = g.w_down + static_cast<size_t>(el) * g.nb_dn + static_cast<size_t>(strip) * nc * TB_dn;
+    tq_strip_vec_q8(Wd, aq_row, asc_row, azs_row, sm[warp], jb, je, kb_dn, lane, acc);
     if (lane < 16) {
         float v = 0.0f;
 #pragma unroll
@@ -487,7 +533,7 @@ static __device__ __forceinline__ void tq_strip_tile_q8(
     float (*sm_acc)[TQ_PROMPT_TILE],
     const int nc, const int kb, const int lane
 ) {
-    const int TB = (kb == 1) ? TQ1_TILE_B : TQ2_TILE_B;
+    const int TB = tq_tb(kb);
     const int r = lane & 15;
     const int half = lane >> 4;
     float acc[TQ_PROMPT_TILE];
@@ -530,6 +576,24 @@ static __device__ __forceinline__ void tq_strip_tile_q8(
 #pragma unroll
                 for (int c = 0; c < 16; ++c) {
                     vv[c] = (static_cast<uint32_t>(ch >> c) & 0x3fffu) * 34038481u + 76625530u;
+                }
+            } else if (kb == 15) {
+                // Only extract row r (bits [24*r, 24*r + 37)) directly from the 50-byte tile!
+                auto get_sb = [&](int k) -> uint32_t {
+                    if (k < 0 || k >= 12) return 0u;
+                    return odd ? tw[k + 1] : __funnelshift_r(tw[k], tw[k + 1], 16);
+                };
+                const uint32_t s0 = (odd ? (tw[0] >> 16) : (tw[0] & 0xffffu)) & 0x3fffu;
+                auto get_st = [&](int w) -> uint32_t {
+                    if (w == 0) return s0 | (get_sb(0) << 14);
+                    if (w < 12) return (get_sb(w - 1) >> 18) | (get_sb(w) << 14);
+                    return get_sb(11) >> 18;
+                };
+                const int w = (3 * r) >> 2;
+                const uint64_t ch = (static_cast<uint64_t>(get_st(w)) | (static_cast<uint64_t>(get_st(w + 1)) << 32)) >> ((24 * r) & 31);
+#pragma unroll
+                for (int c = 0; c < 16; ++c) {
+                    vv[c] = (static_cast<uint32_t>(ch >> ((3 * c) >> 1)) & 0x3fffu) * 34038481u + 76625530u;
                 }
             } else {
                 // Only extract row r (bits [32*r, 32*r + 45]) directly from the 66-byte tile!
@@ -614,7 +678,7 @@ extern "C" __global__ void __launch_bounds__(128) tf_ink2_tq_gu_prompt(
 
     const int el = e - g.ida;
     const int nc = a.H >> 4;
-    const int TB = (g.kb == 1) ? TQ1_TILE_B : TQ2_TILE_B;
+    const int TB = tq_tb(g.kb);
     const uint8_t* Wg = g.w_gate + static_cast<size_t>(el) * g.nb_gu + static_cast<size_t>(strip) * nc * TB;
     const uint8_t* Wu = g.w_up   + static_cast<size_t>(el) * g.nb_gu + static_cast<size_t>(strip) * nc * TB;
 
@@ -671,10 +735,11 @@ extern "C" __global__ void __launch_bounds__(128) tf_ink2_tq_down_prompt(
 
     const int el = e - g.ida;
     const int nc = g.d_ff >> 4;
-    const int TB = (g.kb == 1) ? TQ1_TILE_B : TQ2_TILE_B;
-    const uint8_t* Wd = g.w_down + static_cast<size_t>(el) * g.nb_dn + static_cast<size_t>(strip) * nc * TB;
+    const int kb_dn = g.kb_dn ? g.kb_dn : g.kb;
+    const int TB_dn = tq_tb(kb_dn);
+    const uint8_t* Wd = g.w_down + static_cast<size_t>(el) * g.nb_dn + static_cast<size_t>(strip) * nc * TB_dn;
 
-    tq_strip_tile_q8(Wd, aq, asc, azs, pair_ids, m, a.max_d_ff, a.max_d_ff >> 4, sm[warp], sm_y[warp], nc, g.kb, lane);
+    tq_strip_tile_q8(Wd, aq, asc, azs, pair_ids, m, a.max_d_ff, a.max_d_ff >> 4, sm[warp], sm_y[warp], nc, kb_dn, lane);
 
     if (lane < 16) {
         const int row = strip * 16 + lane;

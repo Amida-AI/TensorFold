@@ -406,6 +406,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []co
     const g_suffixes = [tq.max_groups][]const u8{ "", "_g1", "_g2", "_g3", "_g4", "_g5", "_g6", "_g7" };
     var total_experts: usize = 0;
     var total_k1: usize = 0;
+    var total_k15: usize = 0;
     var total_k2: usize = 0;
 
     for (w.layers, 0..) |*l, li| {
@@ -478,11 +479,16 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []co
             const gd_t = try gs.get("blk.{d}.ffn_down_exps{s}.tq_gain", .{ i, sfx });
 
             const tile_b: usize = @as(usize, @intCast(wg_t.shape[0])) / (h / 16);
-            const kb: i32 = if (tile_b == 34) 1 else if (tile_b == 66) 2 else {
+            const kb: i32 = if (tile_b == 34) 1 else if (tile_b == 50) 15 else if (tile_b == 66) 2 else {
                 std.log.err("inkling2 small gguf: layer {d}{s} unknown tile_b={d}", .{ i, sfx, tile_b });
                 return error.Inkling2WeightMap;
             };
             const d_ff: usize = @as(usize, @intCast(wg_t.shape[1])) * 16;
+            const tile_b_dn: usize = @as(usize, @intCast(wd_t.shape[0])) / (d_ff / 16);
+            const kb_dn: i32 = if (tile_b_dn == 34) 1 else if (tile_b_dn == 50) 15 else if (tile_b_dn == 66) 2 else {
+                std.log.err("inkling2 small gguf: layer {d}{s} unknown down tile_b={d}", .{ i, sfx, tile_b_dn });
+                return error.Inkling2WeightMap;
+            };
             const n_exp: usize = @intCast(wg_t.shape[2]);
             if (d_ff % 64 != 0) return error.Inkling2WeightMap;
             const sign_ff = signs.get(@intCast(d_ff)) orelse {
@@ -491,7 +497,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []co
             };
             const col_gu_ptr: u64 = if (gs.getOpt("blk.{d}.ffn_gate_up_exps{s}.tq_col", .{ i, sfx })) |ct| try uploadRaw(&w, d, ct.bytes) else 0;
             const col_dn_ptr: u64 = if (gs.getOpt("blk.{d}.ffn_down_exps{s}.tq_col", .{ i, sfx })) |ct| try uploadRaw(&w, d, ct.bytes) else 0;
-            if (col_gu_ptr != 0) {
+            if (col_gu_ptr != 0 or col_dn_ptr != 0) {
                 tq_args.has_col = 1;
                 w.has_tq_col = true;
             }
@@ -512,12 +518,13 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []co
                 .n_exp = @intCast(n_exp),
                 .d_ff = @intCast(d_ff),
                 .kb = kb,
+                .kb_dn = kb_dn,
             };
             tq_args.n_groups += 1;
             tq_args.max_d_ff = @max(tq_args.max_d_ff, @as(i32, @intCast(d_ff)));
             ida += n_exp;
             total_experts += n_exp;
-            if (kb == 1) total_k1 += n_exp else total_k2 += n_exp;
+            if (kb == 1) total_k1 += n_exp else if (kb == 15) total_k15 += n_exp else total_k2 += n_exp;
         }
         if (ida != n_kept) {
             std.log.err("inkling2 small gguf: layer {d} expert count mismatch ida={d} vs router n_kept={d}", .{ i, ida, n_kept });
@@ -551,8 +558,8 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []co
         };
     }
 
-    std.log.info("Inkling 2 Small TQ loaded: {d} layers, {d} experts (k=1: {d}, k=2: {d}), {d:.2} GiB device memory", .{
-        t.layers, total_experts, total_k1, total_k2, @as(f64, @floatFromInt(w.bytes)) / (1024.0 * 1024.0 * 1024.0),
+    std.log.info("Inkling 2 Small TQ loaded: {d} layers, {d} experts (k=1: {d}, k=1.5: {d}, k=2: {d}), {d:.2} GiB device memory", .{
+        t.layers, total_experts, total_k1, total_k15, total_k2, @as(f64, @floatFromInt(w.bytes)) / (1024.0 * 1024.0 * 1024.0),
     });
     return w;
 }
